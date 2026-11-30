@@ -569,6 +569,48 @@ service on the Alpine host; items 2 and 6 not run as written).**
 
 ---
 
+## 14. Fix one device (the Help button)
+
+Needs one hub with a TV whose own remote you have, and the TV in view. Use an activity whose
+`describe_activity` shows the TV `on` with an input such as HDMI 2 (not "Smart TV", which no command is
+named after). Do it with `call`, as below; step 6 repeats it with Claude.
+
+```sh
+HUB="Den"; ACT="Watch TV"; TV="Den TV"    # yours here
+mcp-server-harmony call describe_activity activity="$ACT" hub="$HUB"
+mcp-server-harmony call start_activity activity="$ACT" hub="$HUB"
+```
+
+1. **Refusals first, nothing should happen on screen.** With the activity running and the TV on:
+   `call fix_device device="$TV" problem=is_on hub="$HUB"` is refused ("expects Den TV to be on, and you said
+   it is on"). Pick a device the activity leaves off and call `problem=is_off` for it: refused the same way. If the
+   hub has a hand-powered device, any problem on it is refused as "powered by hand".
+2. **Dry run.** `call --dry-run fix_device device="$TV" problem=is_off hub="$HUB"`: `outcome: dry_run`,
+   `sent` names `PowerOn` (or `PowerToggle` on a TV with no discrete on), and the TV doesn't change.
+3. **Power.** Turn the TV off with **its own remote**. `get_status` still shows the activity running: the hub
+   can't see the TV. Then `call fix_device device="$TV" problem=is_off hub="$HUB"`. Expect `done`, the
+   command named in `detail`, and the TV on, on the activity's input. Record whether the TV came back on
+   the right input by itself or needed step 4.
+4. **Input.** With the TV's own remote, switch it to another input. Then
+   `call fix_device device="$TV" problem=wrong_input hub="$HUB"`: expect the command for the expected input
+   (`InputHdmi2` for HDMI 2) and the TV back on that input. If it was refused as "No single command", record the
+   expected input and the input commands it listed: that is `H-COMMAND-NAMES` failing for this device.
+5. **The hub still has it right.** Without touching anything else, run `call power_off hub="$HUB"`. Every
+   device, the TV included, should go off. Then start the activity again: everything comes on as usual. If the
+   TV stays on at the power off, or goes off at the start, the hub's record of it changed when this server
+   pressed it, and `H-PRESS-UNTRACKED` is contradicted. A TV with discrete PowerOn and PowerOff passes this
+   either way, since the hub sends those regardless of what it thinks; the device that really tests it is a
+   toggle-only one (a sound bar is a common one). If you have one, repeat steps 3 and 5 on it, turning it off
+   with its own remote.
+6. **With Claude.** Turn the TV off with its own remote again and run the `fix_activity` prompt. It should
+   describe the activity, ask you (or use the WebOS server, if connected) what each device is doing, and call
+   `harmony_fix_device` once for the TV, not restart the activity.
+
+Confirms: **H-COMMAND-NAMES** (step 4, for each input tried; also step 3 for the power names) and
+**H-PRESS-UNTRACKED** (step 5).
+
+---
+
 ## Which step confirms what
 
 | Assumption         | Step | Confidence before | Notes                                                     |
@@ -592,6 +634,8 @@ service on the Alpine host; items 2 and 6 not run as written).**
 | `H-DIGITS`         | 12   | medium            | **verified 2026-11-12** on the Office LG only: digits intact at 400 ms, `.` and `-` both accepted; single digits alone inconsistent |
 | `H-ACTIVITY-PUSH`  | 13   | medium            | **verified 2026-11-04** for starts from the remote (state followed with no call from us); step 13 re-checked 2026-11-12 (Alexa starts followed too; this server's own start gave one event) |
 | `H-OFF-PUSH`       | 13   | low               | **verified 2026-11-12** for a power off from the Harmony app (step 13.4); the remote's Off button untried |
+| `H-COMMAND-NAMES`  | 14   | medium            | read from the two recorded configs only (every fixit input but "Smart TV" has its command); nothing sent yet |
+| `H-PRESS-UNTRACKED` | 14  | low               | step 14.5; a toggle-only device is the case that matters |
 
 ## What to send back if something fails
 

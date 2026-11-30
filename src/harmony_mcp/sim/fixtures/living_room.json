@@ -1,5 +1,5 @@
 {
- "_comment": "Hand-built in the shape of HarmonyAPI.config (string ids, JSON-string actions). NOT recorded from a hub; see assumptions H-CONFIG-SHAPE and H-FIXIT (each activity's fixit, shaped like published dumps). global and content carry made-up account identifiers so tests can check that doctor --dump and export remove them. Replace or extend with `mcp-server-harmony doctor --dump`.",
+ "_comment": "Hand-built in the shape of HarmonyAPI.config (string ids, JSON-string actions). NOT recorded from a hub; see assumptions H-CONFIG-SHAPE and H-FIXIT (each activity's fixit, shaped like published dumps). global and content carry made-up account identifiers so tests can check that doctor --dump and export remove them. Replace or extend with `mcp-server-harmony doctor --dump`. The input commands follow the naming the real hubs use (ASSUMPTION H-COMMAND-NAMES).",
  "global": {
   "locale": "en-US",
   "timeStampHash": "5d1f0c2e-hub-1/9a8b7c6d-Harmony+Hub-USowner@example.invalidUSMS-0a1b2c3d;e4f5"
@@ -146,6 +146,26 @@
        "action": "{\"command\": \"VolumeUp\", \"type\": \"IRCommand\", \"deviceId\": \"71000001\"}"
       }
      ]
+    },
+    {
+     "name": "Miscellaneous",
+     "function": [
+      {
+       "name": "InputBd/Dvd",
+       "label": "InputBd/Dvd",
+       "action": "{\"command\": \"InputBd/Dvd\", \"type\": \"IRCommand\", \"deviceId\": \"71000001\"}"
+      },
+      {
+       "name": "InputNet",
+       "label": "InputNet",
+       "action": "{\"command\": \"InputNet\", \"type\": \"IRCommand\", \"deviceId\": \"71000001\"}"
+      },
+      {
+       "name": "InputStrmBox",
+       "label": "InputStrmBox",
+       "action": "{\"command\": \"InputStrmBox\", \"type\": \"IRCommand\", \"deviceId\": \"71000001\"}"
+      }
+     ]
     }
    ]
   },
@@ -245,6 +265,21 @@
        "name": ".",
        "label": ".",
        "action": "{\"command\": \".\", \"type\": \"IRCommand\", \"deviceId\": \"71000003\"}"
+      }
+     ]
+    },
+    {
+     "name": "Miscellaneous",
+     "function": [
+      {
+       "name": "InputHdmi1",
+       "label": "InputHdmi1",
+       "action": "{\"command\": \"InputHdmi1\", \"type\": \"IRCommand\", \"deviceId\": \"71000003\"}"
+      },
+      {
+       "name": "InputHdmi2",
+       "label": "InputHdmi2",
+       "action": "{\"command\": \"InputHdmi2\", \"type\": \"IRCommand\", \"deviceId\": \"71000003\"}"
       }
      ]
     }

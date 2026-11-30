@@ -30,6 +30,7 @@ TOOL_NAMES = {
     "harmony_set_sleep_timer",
     "harmony_tune_channel",
     "harmony_get_history",
+    "harmony_fix_device",
 }
 
 

@@ -283,6 +283,30 @@ ASSUMPTIONS: tuple[Assumption, ...] = (
         "to_activity null and source 'elsewhere', and an app power off also dropped a pending sleep timer. "
         "Not tried: the remote's own Off button. The frames and their timing were not captured.",
     ),
+    Assumption(
+        "H-COMMAND-NAMES",
+        "A device's power commands are named PowerOn, PowerOff and PowerToggle, and the command that selects the "
+        "input an activity's fixit calls X is named Input followed by X, ignoring case, spaces and punctuation "
+        "(HDMI 1 is InputHdmi1, BD/DVD is InputBd/Dvd, STRM BOX is InputStrmBox). harmony_fix_device sends only "
+        "a command found this way; anything else it refuses and lists.",
+        "the two recorded 4.15.600 configs (tests/fixtures/recorded/): every fixit Input there has exactly one "
+        "such command on its device except the LG TVs' 'Smart TV', which has none; the power names appear on "
+        "every device that has discrete power. Names come from Logitech's device database, so other brands may "
+        "differ",
+        "medium",
+        note="Read from the recorded configs only; no command chosen this way has been sent on hardware for "
+        "harmony_fix_device (HARDWARE_VALIDATION step 14).",
+    ),
+    Assumption(
+        "H-PRESS-UNTRACKED",
+        "A press sent with holdAction (harmony_send_command, harmony_fix_device) reaches the device only: it does "
+        "not change the hub's own record of that device's power or input, which the next activity switch or "
+        "power off works from. So a PowerToggle sent to fix a device the hub tracks as on leaves the hub still "
+        "tracking it as on.",
+        "none: our guess. aioharmony's holdAction is a plain press, and the Help button is the hub's own "
+        "feature, not this one",
+        "low",
+    ),
 )
 
 # by_id, not a dict comprehension: a repeated id fails at import instead of silently dropping an entry.

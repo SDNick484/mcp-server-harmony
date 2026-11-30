@@ -32,6 +32,10 @@ explain the reasoning behind non-obvious changes instead of only making them.
   `export` CLI command's files (`<hub>.json` scrubbed with doctor's `scrub`, `<hub>.md` worksheet, both 0600).
   Expected state is "unknown" whenever the config doesn't say; never inferred. Not a backup: names, not IR
   codes, and nothing writes back to a hub; keep saying so
+- `src/harmony_mcp/fix.py`: `harmony_fix_device`'s decision, pure: the one command (PowerOn/PowerOff, PowerToggle
+  only without a discrete one, or the expected input's command) that brings a device back to what the running
+  activity expects, given what the caller says is true; otherwise a `HarmonyError` naming the reason. The tool sends
+  it with `HubClient.send` like any press
 - `src/harmony_mcp/assumptions.py`: every unverified protocol claim (id, source, confidence, status); the
   `Assumption` record and the queries are shared `registry.py`. `unverified()` is `simulator-only` only:
   `hardware-contradicted` ones were checked, and `doctor` lists them apart
@@ -71,7 +75,7 @@ explain the reasoning behind non-obvious changes instead of only making them.
   `doctor --dump` captures), `test_assumptions`, `test_history` (injected clock; the file
   round trip, cap, off switch), `test_cli`, `test_stdio`, `test_remote`,
   `test_logsafe`, `test_tasks`, `test_export`,
-  `test_sleep_timer`. Async tests use anyio's plugin.
+  `test_sleep_timer`, `test_fix_device` (every refusal checks nothing was pressed). Async tests use anyio's plugin.
 
 ## Rules for changes
 
@@ -103,6 +107,13 @@ explain the reasoning behind non-obvious changes instead of only making them.
   drop itself (`firing`). Tests shrink `sleep_unit`, `sleep_retry_window` and `sleep_retry_delay`.
 - Several presses that make one action (a channel number) go through `HubClient.send_sequence`: one busy
   check, one rate-limit charge refused whole, one dry-run report. Don't loop over `send`.
+- **`harmony_fix_device` never reads a device's real state and never guesses.** The caller says what is true; the
+  tool only acts when that disagrees with a known expectation (`fixit`), and refuses (sending nothing) when it agrees,
+  when the expectation is unknown, for `manual_power`, for `wrong_input` on `relative_input`, with no activity
+  running, mid-sequence (`require_idle` before reading the activity, since mid-start it is still the old one), and
+  when no single command matches the expected input. Input matching is `Input` + the label, normalised, exactly one
+  hit (ASSUMPTION H-COMMAND-NAMES); don't loosen it to a "closest" match: a real LG's fixit said "Smart TV", and
+  InputTv there is the antenna. It never restarts the activity (that is `fix_stuck_remote`).
 - `catalog.find_command` tries the exact name, then the exact label, before the normalised match, and never
   matches on an empty key: `norm("-")` and `norm(".")` are both `""`.
 - Raise `HarmonyError` (a `ToolError`) for anything the model or user can act on.

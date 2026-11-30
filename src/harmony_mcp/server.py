@@ -52,6 +52,7 @@ from .channels import SEPARATORS, looks_like_number, number_problem
 from .client import HarmonyError, HubClient, Outcome, SleepTimerInfo, Status
 from .config import load_settings
 from .export import ActivityDescription, describe_activity
+from .fix import plan as plan_fix
 from .history import HistoryEvent
 from .hubs import ALL, NO_HUBS, HubRegistry, ref
 from .limits import (
@@ -586,6 +587,54 @@ async def harmony_get_history(
     return page
 
 
+@mcp.tool(title="Fix one device that is out of step", annotations=_ACT)
+# Everyday, like harmony_send_command: it can send PowerOn and PowerToggle, so it can turn a device on, and the
+# tier is decided from the arguments alone, before the device's commands are known. Not idempotent: a toggle sent
+# twice undoes itself.
+@tier("everyday")
+async def harmony_fix_device(
+    device: Annotated[
+        str, Field(description="Device name or ref from harmony_list_devices, e.g. 'Living Room/Onkyo AV Receiver'.")
+    ],
+    problem: Annotated[
+        Literal["is_off", "is_on", "wrong_input"],
+        Field(
+            description="What is actually true right now: is_off (it should be on but is off), is_on (it should be "
+            "off but is on), or wrong_input (it is on the wrong input)."
+        ),
+    ],
+    hub: Hub = None,
+) -> ActionResult:
+    """The remote's Help button for one device: resend its power or input when it is out of step with the activity.
+
+    The hub can't see its devices, so when a TV misses its power-on, or someone uses the TV's own remote, the
+    activity looks on while the screen is dark. Pass what you know is true: from the user ("the TV didn't come on"),
+    or from another tool in this session that reports that device's real power or input. Don't infer it.
+
+    Sends one command toward what the running activity expects: PowerOn (or PowerToggle if the device has no
+    discrete on) for is_off, PowerOff (or PowerToggle) for is_on, the expected input's command for wrong_input. A
+    toggle flips whatever state the device is in, so check again before repeating. It refuses, sending nothing,
+    when the report agrees with what the activity expects, when the expected state is unknown, when the device is
+    powered by hand or steps through its inputs, when no activity is running or one is starting, and when no single
+    command clearly selects the expected input (it lists the device's input commands instead). It does not restart
+    the activity; the fix_activity prompt walks through a whole activity.
+    """
+    r = await ready_hubs()
+    h, dev = r.device(device, hub)
+    h.require_idle(f"fix {dev.name}")
+    act = h.current_activity()
+    if act is None:
+        raise HarmonyError(
+            f"No activity is running on {h.name}, so nothing expects {dev.name} to be any way in particular. Start an "
+            "activity with harmony_start_activity, or press a button on it with harmony_send_command."
+        )
+    fix = plan_fix(h.name, h.catalog, act, dev, problem)
+    # A plain press, so the busy guard, the rate limit and dry run apply. It leaves the hub's own idea of the
+    # device alone, which is the point: the hub already expects the right thing (ASSUMPTION H-PRESS-UNTRACKED).
+    outcome = await h.send(fix.command)
+    return _result(h, outcome, fix.done, "")
+
+
 # Every tool is registered by now: shorten what tools/list sends (see tools.py).
 trim_tools(mcp)
 
@@ -630,6 +679,29 @@ def fix_stuck_remote(hub: str = "") -> str:
         "4. Tell me what you did. Background: the hub can stay Bluetooth-connected to a streamer (such as "
         "an NVIDIA Shield) without its buttons working, typically after the streamer reboots; restarting the "
         "activity re-establishes it."
+    )
+
+
+@mcp.prompt(title="Fix an activity that didn't come on right")
+def fix_activity(hub: str = "") -> str:
+    """Check each device in the running activity and resend one power or input command where one is out of step."""
+    where = f"the hub {hub!r}" if hub else "the hub that is on (ask me which if several are)"
+    return (
+        f"Something in the running activity on {where} isn't right (a dark screen, no sound, the wrong input). "
+        "Please:\n"
+        "1. Call harmony_get_status for the running activity, then harmony_describe_activity for it. If "
+        "expected_state is 'unknown', skip to step 5.\n"
+        "2. For each device it lists as on or off, find out what is actually true. If another tool in this "
+        "session reports that device's real state (a TV's or receiver's own server, for its power or input), use "
+        "it. Otherwise ask me what I see. Never assume a device is fine or broken without one of those.\n"
+        "3. For each device that differs from what the activity expects, call harmony_fix_device once with what "
+        "is true: is_off, is_on or wrong_input. Then check that device again the same way before anything else, "
+        "since a power toggle sent twice undoes itself.\n"
+        "4. If harmony_fix_device refuses, tell me its reason. If it lists input commands because none clearly "
+        "matched, ask me which one is right before sending it with harmony_send_command.\n"
+        "5. Only if that didn't fix it: restart the activity as the fix_stuck_remote prompt does (harmony_power_off "
+        "for that hub, wait until harmony_get_status shows transition null, then harmony_start_activity).\n"
+        "6. Tell me what you found and what you sent."
     )
 
 
