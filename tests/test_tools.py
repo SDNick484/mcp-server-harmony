@@ -357,3 +357,23 @@ async def test_unconfigured_server_still_answers_status(tmp_path, monkeypatch, f
         assert result.is_error and "check --host" in text(result)
     finally:
         await c.__aexit__(None, None, None)
+
+
+async def test_with_feedback_on_every_tool_still_has_a_title_annotations_and_a_tier(settings, factory, monkeypatch):
+    # harmony_send_feedback exists only while HARMONY_FEEDBACK is on (test_feedback_tool.py), so the checks that
+    # loop over tools/list for the default set are repeated here with it listed.
+    from .test_authorization import assert_every_tool_has_a_tier
+
+    monkeypatch.setenv("HARMONY_FEEDBACK", "on")
+    c = await connect(monkeypatch, factory)
+    try:
+        listed = await tools(c)
+        assert set(listed) == TOOL_NAMES | {"harmony_send_feedback"}
+        for t in listed.values():
+            a = t.annotations
+            assert t.title and t.description and a is not None and a.open_world_hint is False, t.name
+            if not a.read_only_hint:
+                assert a.destructive_hint is False and a.idempotent_hint is not None, t.name
+        await assert_every_tool_has_a_tier(server.mcp)
+    finally:
+        await c.__aexit__(None, None, None)

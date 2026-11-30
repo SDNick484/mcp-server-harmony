@@ -219,6 +219,7 @@ and an MCP call over HTTP reaching a simulated hub.
 | `HARMONY_DRY_RUN`        | off                                   | Read the hubs, send nothing that changes anything (`serve --dry-run` too) |
 | `HARMONY_LOG_UNREDACTED` | off                                   | Don't mask IPs and MACs in logs (`--no-redact`); secrets stay masked |
 | `HARMONY_HISTORY`        | on                                    | `off` stops recording activity changes (see Activity history); beats `"history"` in `config.json` |
+| `HARMONY_FEEDBACK`       | off                                   | `on` adds the `harmony_send_feedback` tool (see [Feedback](#feedback-off-by-default)); beats `"feedback"` in `config.json` |
 | `HARMONY_VOLUME_UP_LIMIT` | 20                                   | Volume-up presses allowed per hub in any 5 minutes, 1-20; beats `"volume_up_limit"` in `config.json` |
 | `MCP_ALLOWED_SERVICE_TOKENS` | *(none)*                          | `serve --http` only: comma-separated Cloudflare Access service-token client IDs (e.g. `token-1.access`) admitted as automated callers; unset admits none (403) |
 | `MCP_AUTOMATION_TIERS`   | `read,power-off`                      | `serve --http` only: what an admitted service token may use; may add `everyday`, never `costly` (see [Who may call what](#who-may-call-what)) |
@@ -268,8 +269,9 @@ like any other config problem. `check` keeps the map when it rewrites the file, 
 | `harmony_tune_channel`    | Press a channel number (`702`, `5.1`, `5-1`) or a favorite's name as one digit sequence; `enter` adds a select press |
 | `harmony_get_history`     | What each hub's activity changed from and to, and when, newest first (or `after_seq` to catch up) |
 | `harmony_fix_device`      | The Help button for one device: given what is true (`is_off`, `is_on`, `wrong_input`), resend its power or input toward what the running activity expects; see [Fixing one device](#fixing-one-device) |
+| `harmony_send_feedback`   | **Off by default** (`HARMONY_FEEDBACK=on`; not listed otherwise). Saves a report about this server's tools in a local file and returns a prefilled issue link for you to read and open; see [Feedback](#feedback-off-by-default) |
 
-Every tool except `harmony_get_status` takes an optional `hub`. Actions return
+Every tool except `harmony_get_status` and `harmony_send_feedback` takes an optional `hub`. Actions return
 `{hub, outcome: done | unchanged | dry_run | error, detail, sent}`, where `sent` lists the frames
 that went to the hub. The server also offers resources (`harmony://hubs`,
 `harmony://hubs/{hub}`) with each hub's catalog, a `fix_stuck_remote` prompt for the
@@ -321,7 +323,8 @@ service token, if you admit one, gets only `MCP_AUTOMATION_TIERS` (default `read
   cancels, which is `everyday`).
 - `everyday`: `harmony_start_activity`, `harmony_send_command` (it can press any button, power-on and
   power-toggle included, so it is never `power-off`), `harmony_tune_channel`, `harmony_fix_device` (it can
-  send `PowerOn` or `PowerToggle`, so the same reasoning applies).
+  send `PowerOn` or `PowerToggle`, so the same reasoning applies), and `harmony_send_feedback` when it is
+  switched on (so an automated caller cannot file reports unless you add `everyday` to `MCP_AUTOMATION_TIERS`).
 - `costly`: none is costly; no tool asks for confirmation.
 
 A service token now gets 403 unless its client ID is in `MCP_ALLOWED_SERVICE_TOKENS`, even with no email
@@ -394,6 +397,31 @@ but a `call` never adds to the file, not even the `recording_started` marker (ot
 server is running, a change a `call` makes is pushed to it by the hub and recorded there as `elsewhere`,
 so it is not written twice. A `call` made while no server runs leaves no record. Because a server may be
 appending while a `call` reads, a half-written last line is skipped, never an error.
+
+### Feedback (off by default)
+
+`harmony_send_feedback(kind, summary, tool, detail, source)` is an experiment, so it is off: with the switch
+off the tool is not in `tools/list` at all. A model that works around a flaw in a tool (five calls because a
+list has no filter, a guess because an error did not say what to try) still gets the right result, and nobody
+learns the flaw exists; this tool lets it say so. It is the pilot of a module shared with the sibling servers.
+
+- **Switch.** `HARMONY_FEEDBACK=on` or `"feedback": true` in `config.json`; the environment wins, and a value
+  that is neither on nor off is reported at startup and by `doctor` and leaves it off. Restart to change it. For
+  the OpenRC service, add `HARMONY_FEEDBACK=on` to `/etc/mcp-server-harmony/env` and
+  `rc-service mcp-server-harmony restart`; remove the line (or set `off`) and restart to turn it off again.
+- **File.** Each report is one line of `feedback.jsonl` in the config directory, readable by you only (mode
+  0600), newest 200 kept, at most 5 new reports per hour. A repeat of a report adds to its count instead of a
+  line. A record has the kind, the tool, the summary, an optional detail, whether the model or you asked for it,
+  this server's version and when. Never a hub address: every configured hub's host is taken out, and addresses,
+  MACs, e-mail addresses and secrets in a recognised form (`logsafe`) are masked. Hub and activity names are
+  your own words and stay as written. A failure to write is reported in the result and never an error. To forget
+  what was kept, delete the file.
+- **Nothing is sent.** There is no telemetry and no API call. The tool returns a prefilled "new issue" link for
+  this repository and tells the model to offer it to you, not to open it. Opening it is the only step where text
+  can become public, so read what it contains first: it was written by an assistant, and the scrub cannot know
+  what is private in free text (a password written as `password=...`, say).
+- **Nothing reads reports back.** No tool lists earlier reports: they are data for a person to judge, and a tool
+  returning them would hand model-written text back to a model as if it were fact.
 
 ## Safety design
 
@@ -502,6 +530,7 @@ What the tests cover:
 | `test_export.py`      | `export` against the fake hub: both files, owner-only, no account identifiers, `--redact`        |
 | `test_channels.py`    | Tuning: channel numbers, favorites, the digit sequence, and the `-`/`.` lookup fix                |
 | `test_fix_device.py`  | `harmony_fix_device`: each problem, every refusal, input matching (also on the recorded configs), dry run, the `fix_activity` prompt |
+| `test_feedback_tool.py` | `harmony_send_feedback`: off by default, the switch, scrubbing, repeats, a failed write          |
 
 ## Verification status
 
