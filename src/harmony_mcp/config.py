@@ -27,6 +27,9 @@ overwrites one.
 cap on volume-up presses per hub in any five minutes: 1 to 20, default 20
 (limits.py says why).
 
+``"feedback": true`` (or ``HARMONY_FEEDBACK=on``, which wins) offers the harmony_send_feedback tool; it is off
+by default, since it is an experiment and a release must not add a tool to everyone's list.
+
 ``HARMONY_HOSTS`` (comma-separated) or ``HARMONY_HOST`` replaces the file's
 list, picking up names from the file for hosts it also lists. The old
 single-hub form ``{"host": "..."}`` still works.
@@ -89,6 +92,9 @@ class Settings:
     # Record activity changes (history.py), in memory and in history.jsonl in the config directory.
     # HARMONY_HISTORY=off or "history": false in config.json turns it off.
     history: bool = True
+    # Offer harmony_send_feedback (feedback.py, shared), which keeps a report in feedback.jsonl in the config
+    # directory. An experiment, so unlike history it is OFF unless HARMONY_FEEDBACK=on or "feedback": true.
+    feedback: bool = False
     # Volume-up presses allowed per hub in any VOLUME_UP_WINDOW (limits.py); settings can only lower it.
     volume_up_limit: int = VOLUME_UP_LIMIT
     # Problems found while loading, as sentences; logged at startup and shown by `doctor`.
@@ -121,6 +127,22 @@ def _history_enabled(env: str | None, data: dict[str, Any], problems: list[str])
         return value is not False
     problems.append(f"ignoring history {value!r} in config.json: expected true or false")
     return True
+
+
+def _feedback_enabled(env: str | None, data: dict[str, Any], problems: list[str]) -> bool:
+    """HARMONY_FEEDBACK wins over config.json's "feedback"; the default is off (the reverse of history)."""
+    if env is not None and env.strip():
+        word = env.strip().lower()
+        if word in _ON:
+            return True
+        if word in _OFF:
+            return False
+        problems.append(f"ignoring HARMONY_FEEDBACK={env!r}: expected on or off")
+    value = data.get("feedback")
+    if value is None or isinstance(value, bool):
+        return value is True
+    problems.append(f"ignoring feedback {value!r} in config.json: expected true or false")
+    return False
 
 
 def _host_problem(host: str) -> str | None:
@@ -258,6 +280,7 @@ def load_settings() -> Settings:
         port=port,
         dry_run=_flag(os.environ.get("HARMONY_DRY_RUN")),
         history=_history_enabled(os.environ.get("HARMONY_HISTORY"), data, problems),
+        feedback=_feedback_enabled(os.environ.get("HARMONY_FEEDBACK"), data, problems),
         volume_up_limit=_volume_up_limit(os.environ.get("HARMONY_VOLUME_UP_LIMIT"), data, problems),
         problems=tuple(problems),
     )

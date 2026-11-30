@@ -54,3 +54,35 @@ def test_missing_or_corrupt_config(tmp_path, monkeypatch):
     assert load_settings().configured is False
     (tmp_path / "config.json").write_text("{not json")
     assert load_settings().hubs == ()
+
+
+# --- the feedback switch (off by default, the reverse of history) ---------------------------------
+def test_feedback_is_off_by_default(config_dir):
+    s = load_settings()
+    assert s.feedback is False and s.problems == ()
+
+
+def test_the_feedback_switch_in_config_and_env(config_dir, monkeypatch):
+    (config_dir / "config.json").write_text(json.dumps({"hubs": [{"host": LIVING}], "feedback": True}))
+    assert load_settings().feedback is True
+    monkeypatch.setenv("HARMONY_FEEDBACK", "off")  # the environment wins over the file, both ways
+    assert load_settings().feedback is False
+    (config_dir / "config.json").write_text(json.dumps({"hubs": [{"host": LIVING}], "feedback": False}))
+    monkeypatch.setenv("HARMONY_FEEDBACK", "ON")
+    assert load_settings().feedback is True
+    monkeypatch.setenv("HARMONY_FEEDBACK", "  ")  # blank is unset: the file decides
+    assert load_settings().feedback is False
+
+
+def test_a_bad_feedback_value_is_a_problem_and_leaves_it_off(config_dir, monkeypatch):
+    monkeypatch.setenv("HARMONY_FEEDBACK", "maybe")
+    s = load_settings()
+    assert s.feedback is False and any("HARMONY_FEEDBACK" in p for p in s.problems)
+    # A bad environment value is ignored, not obeyed as "off": a valid file value still applies.
+    (config_dir / "config.json").write_text(json.dumps({"hubs": [{"host": LIVING}], "feedback": True}))
+    s = load_settings()
+    assert s.feedback is True and any("HARMONY_FEEDBACK" in p for p in s.problems)
+    monkeypatch.delenv("HARMONY_FEEDBACK")
+    (config_dir / "config.json").write_text(json.dumps({"hubs": [{"host": LIVING}], "feedback": "yes"}))
+    s = load_settings()
+    assert s.feedback is False and any("config.json" in p and "feedback" in p for p in s.problems)

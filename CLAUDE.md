@@ -49,13 +49,23 @@ explain the reasoning behind non-obvious changes instead of only making them.
   an address; a write failure is logged once and never breaks anything. `call` is read-only
   (`History.read_only`, set by `cli._cmd_call` through `server.record_history`): it loads the file but records nothing,
   so one-shot runs add no `recording_started` noise; a loader must tolerate a line another process is still writing
+- `src/harmony_mcp/server.py` also holds `harmony_send_feedback`, the pilot of the shared `feedback.py`. It is **off by default
+  and not decorated with `@mcp.tool`**: `_enable_feedback` (called from the lifespan, after settings load) registers it with
+  `mcp.add_tool` only when `Settings.feedback` is on (`HARMONY_FEEDBACK=on` / `"feedback": true`; default off, the reverse of
+  history) and `_disable_feedback` removes it at shutdown, so with the switch off `tools/list` is exactly `TOOL_NAMES`. Keep it
+  out of `TOOL_NAMES` (that set is the default list). It is `ACT` (open_world false: nothing leaves the machine) and
+  `@tier("everyday")`. Reports go to `feedback.jsonl` in the config dir through the shared `FeedbackStore`, scrubbed by
+  `_feedback_scrub` (every configured hub host, then `logsafe.redact`). The issue link's repo is the package's Homepage
+  metadata, not a second copy. No tool reads reports back, on purpose: a report is model-written text for a person to judge.
 - `src/harmony_mcp/limits.py`: this server's rate-limit numbers and per-call caps (the mechanism,
   `TokenBucket` and `refusal`, is shared `ratelimit.py`)
 - **Shared with the siblings; the source of truth is mcp-server-shared.** `src/harmony_mcp/remote.py`,
-  `logsafe.py`, `tasks.py` (`stop_task`), `ratelimit.py`, `registry.py` (the assumption record and its
+  `logsafe.py`, `tasks.py` (`stop_task`), `ratelimit.py`, `lookup.py` (unknown-name suggestions), `tools.py` (annotation
+  presets and `trim_tools`), `feedback.py` (the feedback store and issue link), `registry.py` (the assumption record and its
   queries; `assumptions.py` is only Harmony's list, with `unverified()`/`contradicted()` defaulting the
   shared queries to it), `scripts/sync_shared.py`, and
-  `tests/test_remote.py`, `test_logsafe.py`, `test_tasks.py`, `test_ratelimit.py`, `test_registry.py`
+  `tests/test_remote.py`, `test_logsafe.py`, `test_tasks.py`, `test_ratelimit.py`, `test_registry.py`, `test_lookup.py`, `test_tool_annotations.py`,
+  `test_authorization.py`, `test_feedback.py`
   (rendered with this package's name); mcp-server-shared's
   `shared.toml` is the full list. Don't edit them here: change them in mcp-server-shared, then run
   `python scripts/sync_shared.py --update` here and commit the files together with `shared.lock`.
@@ -75,7 +85,8 @@ explain the reasoning behind non-obvious changes instead of only making them.
   `doctor --dump` captures), `test_assumptions`, `test_history` (injected clock; the file
   round trip, cap, off switch), `test_cli`, `test_stdio`, `test_remote`,
   `test_logsafe`, `test_tasks`, `test_export`,
-  `test_sleep_timer`, `test_fix_device` (every refusal checks nothing was pressed). Async tests use anyio's plugin.
+  `test_sleep_timer`, `test_fix_device` (every refusal checks nothing was pressed), `test_feedback_tool` (the switch, the
+  tool's contract, scrubbing, a failed write). Async tests use anyio's plugin.
 
 ## Rules for changes
 

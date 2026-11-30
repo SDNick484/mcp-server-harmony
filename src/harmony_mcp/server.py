@@ -37,8 +37,10 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+import re
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, suppress
+from importlib import metadata
 from typing import Annotated, Literal, NotRequired
 from urllib.parse import unquote
 
@@ -50,8 +52,10 @@ from . import __version__
 from .catalog import Catalog, Command
 from .channels import SEPARATORS, looks_like_number, number_problem
 from .client import HarmonyError, HubClient, Outcome, SleepTimerInfo, Status
-from .config import load_settings
+from .config import Settings, config_dir, load_settings
 from .export import ActivityDescription, describe_activity
+from .feedback import DESCRIPTION as FEEDBACK_DESCRIPTION
+from .feedback import MAX_DETAIL, MAX_SUMMARY, MAX_TOOL, FeedbackStore, issue_url
 from .fix import plan as plan_fix
 from .history import HistoryEvent
 from .hubs import ALL, NO_HUBS, HubRegistry, ref
@@ -63,6 +67,7 @@ from .limits import (
     MAX_SLEEP_MINUTES,
     MIN_DELAY_MS,
 )
+from .logsafe import redact
 from .lookup import unknown_with_suggestions
 from .remote import request_state_security, tier
 from .tools import ACT, ACT_IDEMPOTENT, READ_ONLY, trim_tools
@@ -74,6 +79,10 @@ _hubs: HubRegistry | None = None
 # process: it only reads the history file (history.py explains why). A module flag, not a tool argument:
 # the model must never be able to switch recording off.
 record_history = True
+# The feedback store, set only while the server runs with feedback switched on (see `_enable_feedback`).
+_feedback: FeedbackStore | None = None
+FEEDBACK_TOOL = "harmony_send_feedback"
+FEEDBACK_FILE = "feedback.jsonl"
 
 
 def hubs() -> HubRegistry:
@@ -97,9 +106,11 @@ async def lifespan(_server: MCPServer) -> AsyncIterator[None]:
     # constructor, so a read-only history still has what the real server wrote.
     _hubs.history.read_only = not record_history
     await _hubs.start()
+    _enable_feedback(_hubs.settings)
     try:
         yield
     finally:
+        _disable_feedback()
         await _hubs.stop()
         _hubs = None
 
@@ -195,6 +206,15 @@ class HistoryPage(TypedDict):
     expired: bool  # after_seq no longer lines up (older records were dropped, or the counter restarted)
     events: list[HistoryEvent]
     hint: NotRequired[str]
+
+
+class FeedbackResult(TypedDict):
+    saved: bool  # false: nothing was written (see message); the session carries on
+    status: Literal["new", "duplicate", "rejected", "refused", "error"]
+    message: str  # one sentence for the model to pass on
+    occurrences: NotRequired[int]  # how many times this report has been made (saved reports only)
+    issue_url: NotRequired[str]  # a prefilled "new issue" link for the person; nothing is filed by this tool
+    hint: NotRequired[str]  # what to do with issue_url
 
 
 def _commands_view(catalog: Catalog, commands: tuple[Command, ...]) -> list[CommandInfo]:
@@ -633,6 +653,123 @@ async def harmony_fix_device(
     # device alone, which is the point: the hub already expects the right thing (ASSUMPTION H-PRESS-UNTRACKED).
     outcome = await h.send(fix.command)
     return _result(h, outcome, fix.done, "")
+
+
+# --- feedback: off by default, registered only when switched on --------------------------------------
+# harmony_send_feedback is the pilot of the shared feedback module. It is an experiment, so a release must not
+# add a tool to everyone's list, and switching it off again must not need a release: it is not decorated with
+# @mcp.tool like the others. `_enable_feedback` registers it when the server starts with HARMONY_FEEDBACK=on
+# (or "feedback": true in config.json) and `_disable_feedback` removes it at shutdown, so with the switch off it
+# is absent from tools/list rather than present and refusing. No tool reads a report back: a report is data
+# for a person to judge, and returning model-written text to a model would hand it back as if it were fact.
+_FEEDBACK_HINT = (
+    "Offer this link to the person; do not open it yourself. Tell them to read the text first: it was written "
+    "by an assistant, and hub and activity names in it are your household's own words. Nothing was sent anywhere."
+)
+
+
+def _repo_url() -> str | None:
+    """This repository's address, from the package's own metadata (pyproject's Homepage), not typed twice."""
+    with suppress(metadata.PackageNotFoundError):
+        entries: list[str] = metadata.metadata("mcp-server-harmony").get_all("Project-URL") or []
+        for entry in entries:
+            label, _, url = entry.partition(",")
+            if label.strip().lower() == "homepage" and url.strip().startswith("https://"):
+                return url.strip()
+    return None
+
+
+def _feedback_scrub(settings: Settings) -> Callable[[str], str]:
+    """The feedback store's scrub: every configured hub host (a name or an address) goes, then logsafe.redact
+    masks the rest (addresses, MACs, e-mail, secrets). Hub and activity names stay: they are what a report is about."""
+    hosts = [re.compile(re.escape(h.host), re.IGNORECASE) for h in settings.hubs]
+
+    def scrub(text: str) -> str:
+        for pattern in hosts:
+            text = pattern.sub("<hub>", text)
+        return redact(text)
+
+    return scrub
+
+
+async def harmony_send_feedback(
+    kind: Annotated[
+        Literal["bug", "improvement", "feature"],
+        Field(
+            description=(
+                "bug: a tool misbehaved. improvement: it worked but was unclear or awkward. "
+                "feature: it lacked something."
+            )
+        ),
+    ],
+    summary: Annotated[
+        str,
+        Field(
+            min_length=1, max_length=MAX_SUMMARY, description="One short sentence saying what went wrong or is missing."
+        ),
+    ],
+    tool: Annotated[
+        str | None,
+        Field(
+            max_length=MAX_TOOL,
+            pattern=r"^[A-Za-z0-9_]+$",
+            description="The tool concerned, e.g. harmony_tune_channel.",
+        ),
+    ] = None,
+    detail: Annotated[
+        str | None,
+        Field(
+            max_length=MAX_DETAIL,
+            description="What you tried, what happened, what you expected, any workaround. No addresses or secrets.",
+        ),
+    ] = None,
+    source: Annotated[
+        Literal["agent", "user"],
+        Field(description="agent: your own observation. user: the person asked you to send this."),
+    ] = "agent",
+) -> FeedbackResult:
+    store = _feedback
+    if store is None:  # switched off (or not started): registered tools are removed, so only a stale caller gets here
+        return {"saved": False, "status": "error", "message": "Feedback is switched off on this server."}
+    # record() never raises for I/O or a bad scrub: a failure comes back as saved=false, never an error result.
+    result = store.record(kind, summary, tool=tool, detail=detail, source=source, server="harmony", version=__version__)
+    out: FeedbackResult = {"saved": result["saved"], "status": result["status"], "message": result["message"]}
+    if not result["saved"]:
+        return out
+    out["occurrences"] = result["occurrences"]
+    repo = _repo_url()
+    if repo is not None:
+        try:
+            out["issue_url"] = issue_url(repo, result["record"])
+            out["hint"] = _FEEDBACK_HINT
+        except ValueError:  # a repo address the shared module will not use: say nothing rather than a bad link
+            log.warning("feedback saved, but no issue link was built for %r", repo)
+    return out
+
+
+def _enable_feedback(settings: Settings) -> None:
+    """Register harmony_send_feedback when the switch is on (called at startup, after settings are loaded)."""
+    global _feedback
+    if not settings.feedback:
+        return
+    _feedback = FeedbackStore(config_dir() / FEEDBACK_FILE, scrub=_feedback_scrub(settings))
+    mcp.add_tool(
+        tier("everyday")(harmony_send_feedback),
+        name=FEEDBACK_TOOL,
+        title="Send feedback about this server",
+        description=FEEDBACK_DESCRIPTION,
+        annotations=_ACT,
+    )
+    trim_tools(mcp)  # idempotent: the tools trimmed at import are left as they are
+    log.info("harmony_send_feedback is on: reports are kept in %s", _feedback.path.name)
+
+
+def _disable_feedback() -> None:
+    """Take the tool and the store away again (shutdown; also keeps in-process tests apart)."""
+    global _feedback
+    _feedback = None
+    with suppress(Exception):  # not registered when the switch was off
+        mcp.remove_tool(FEEDBACK_TOOL)
 
 
 # Every tool is registered by now: shorten what tools/list sends (see tools.py).
