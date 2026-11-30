@@ -476,6 +476,15 @@ class HubClient:
             raise HarmonyError(f"{self.name} is busy {what}; {doing} once it finishes (check get_status).")
         return api
 
+    def require_idle(self, doing: str) -> None:
+        """Refuse now, as a press would, if the hub is unreachable or mid-sequence.
+
+        For a tool that reads the running activity before it decides what to send (harmony_fix_device):
+        mid-start, ``activity_id`` is still the *previous* activity, so its expectations are the wrong ones.
+        The press itself checks again.
+        """
+        self._require_idle(doing)
+
     def _limit(self, bucket: TokenBucket, n: int, what: str) -> None:
         wait = bucket.take(n)
         if wait:

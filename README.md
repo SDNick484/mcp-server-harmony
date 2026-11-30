@@ -168,6 +168,7 @@ Things you can ask:
 - *"Tune the living room TV to ESPN"* (or *"tune to 9.1"*).
 - *"Turn the bedroom TV off in 45 minutes."*
 - *"How long was the office TV on today, and was it turned on from the remote?"*
+- *"The den TV didn't come on with the activity. Fix it."*
 - *"I'm moving to a Sofabaton X2 — write a checklist for rebuilding all my Harmony activities there."*
 
 As a service (Streamable HTTP), to share one instance between Claude Code, Claude Desktop and
@@ -266,14 +267,16 @@ like any other config problem. `check` keeps the map when it rewrites the file, 
 | `harmony_set_sleep_timer` | Turn a hub's TV system off in 1-720 minutes (`minutes`; 0 cancels); a new one replaces the old; see [Sleep timer](#sleep-timer) |
 | `harmony_tune_channel`    | Press a channel number (`702`, `5.1`, `5-1`) or a favorite's name as one digit sequence; `enter` adds a select press |
 | `harmony_get_history`     | What each hub's activity changed from and to, and when, newest first (or `after_seq` to catch up) |
+| `harmony_fix_device`      | The Help button for one device: given what is true (`is_off`, `is_on`, `wrong_input`), resend its power or input toward what the running activity expects; see [Fixing one device](#fixing-one-device) |
 
 Every tool except `harmony_get_status` takes an optional `hub`. Actions return
 `{hub, outcome: done | unchanged | dry_run | error, detail, sent}`, where `sent` lists the frames
 that went to the hub. The server also offers resources (`harmony://hubs`,
 `harmony://hubs/{hub}`) with each hub's catalog, a `fix_stuck_remote` prompt for the
-Shield's Bluetooth keyboard getting stuck, and a `migrate_to_another_remote(target)` prompt that
-describes every activity and writes a rebuild checklist for the remote you name (the chat version
-of [`export`](#export-your-setup)).
+Shield's Bluetooth keyboard getting stuck, a `fix_activity` prompt that checks each device in the
+running activity and calls `harmony_fix_device` where one is out of step, and a
+`migrate_to_another_remote(target)` prompt that describes every activity and writes a rebuild
+checklist for the remote you name (the chat version of [`export`](#export-your-setup)).
 
 There is deliberately no tool that returns a hub's raw config: it is tens of kilobytes that a
 model has no use for. `harmony_describe_activity` returns the part that matters, and `export`
@@ -282,6 +285,30 @@ writes the whole config to a file.
 `harmony_describe_activity` reads each activity's `fixit` data from the hub's config (`H-FIXIT`,
 checked against the Harmony app on two activities, firmware 4.15.600). When an activity has none, it says `expected_state:
 "unknown"` and reports power as `unknown` rather than guessing.
+
+### Fixing one device
+
+A hub can't see its devices: it remembers what it last told each one. When a TV misses its power-on,
+or someone uses the TV's own remote, the activity looks on and the screen is dark. The physical
+remote's Help button asks "is the TV on?" and resends one command. `harmony_fix_device(device,
+problem)` is that button for a model:
+
+- **It never reads a device's real state.** The caller says what is true: `is_off`, `is_on` or
+  `wrong_input`, from the user ("the TV didn't come on") or from another server in the session that
+  can read that TV or receiver. Checking across servers is the client's job, not this one's.
+- **It only fixes toward what the running activity expects** (its `fixit`, the same data
+  `harmony_describe_activity` shows). `is_off` for a device the activity wants on sends `PowerOn`, or
+  `PowerToggle` when the device has no discrete on; `is_on` for a device it wants off sends `PowerOff`
+  or `PowerToggle`; `wrong_input` sends the expected input's command. One press, through the same busy
+  guard, rate limit and dry run as `harmony_send_command`. It doesn't restart the activity or change what
+  the hub believes (`H-PRESS-UNTRACKED`).
+- **The input is matched conservatively.** The hub names an input "HDMI 1" and its command
+  `InputHdmi1`; only a command named `Input` plus the input's name (ignoring case, spaces and
+  punctuation) counts, and only when exactly one does (`H-COMMAND-NAMES`). Otherwise nothing is sent and
+  the device's input commands are listed so you can pick one with `harmony_send_command`. On a real LG
+  the expected input was "Smart TV", which no command is named after; that is refused, not guessed.
+
+The `fix_activity` prompt walks a whole activity this way, then falls back to restarting it.
 
 ### Who may call what
 
@@ -293,7 +320,8 @@ service token, if you admit one, gets only `MCP_AUTOMATION_TIERS` (default `read
 - `power-off`: `harmony_power_off`, and `harmony_set_sleep_timer` when it sets a timer (`minutes` above 0; 0
   cancels, which is `everyday`).
 - `everyday`: `harmony_start_activity`, `harmony_send_command` (it can press any button, power-on and
-  power-toggle included, so it is never `power-off`), `harmony_tune_channel`.
+  power-toggle included, so it is never `power-off`), `harmony_tune_channel`, `harmony_fix_device` (it can
+  send `PowerOn` or `PowerToggle`, so the same reasoning applies).
 - `costly`: none is costly; no tool asks for confirmation.
 
 A service token now gets 403 unless its client ID is in `MCP_ALLOWED_SERVICE_TOKENS`, even with no email
@@ -406,6 +434,15 @@ appending while a `call` reads, a half-written last line is skipped, never an er
   `config.json`: nothing is then recorded, in memory or on disk, and `harmony_get_history` says so.
   To forget what was kept, delete the file. If the file can't be written (a read-only disk), that is
   logged once and history carries on in memory.
+- **Fixing a device sends power only on a report that disagrees with the activity.**
+  `harmony_fix_device` acts on the caller's word, so it refuses, sending nothing, when that word agrees
+  with what the activity expects (`is_off` for a device it leaves off: a toggle then would turn it on),
+  when the activity's expected state is unknown (no `fixit`, or that device's power isn't given), when
+  the device is powered by hand or steps through its inputs, when no activity is running or one is
+  starting or powering off, and when no single command clearly selects the expected input. Its arguments
+  never become a command string: the device is resolved through the catalog and the command is one that
+  device already has. A toggle flips whatever the device is in, so a second call is a second flip; the
+  tool says so when it sends one.
 - **Dry run.** `serve --dry-run` (or `call --dry-run`) reads the hubs and reports what it
   would send.
 - **Resilient.** Each hub reconnects with backoff, and re-reads its state after a reconnect. If the
@@ -464,6 +501,7 @@ What the tests cover:
 | `test_assumptions.py` | Every assumption appears here and in HARDWARE_VALIDATION.md                                     |
 | `test_export.py`      | `export` against the fake hub: both files, owner-only, no account identifiers, `--redact`        |
 | `test_channels.py`    | Tuning: channel numbers, favorites, the digit sequence, and the `-`/`.` lookup fix                |
+| `test_fix_device.py`  | `harmony_fix_device`: each problem, every refusal, input matching (also on the recorded configs), dry run, the `fix_activity` prompt |
 
 ## Verification status
 
@@ -493,6 +531,8 @@ simulator only:
 | `H-DIGITS`         | medium     | hardware-verified |
 | `H-ACTIVITY-PUSH`  | medium     | hardware-verified |
 | `H-OFF-PUSH`       | low        | hardware-verified |
+| `H-COMMAND-NAMES`  | medium     | simulator-only |
+| `H-PRESS-UNTRACKED` | low       | simulator-only |
 
 "High" means aioharmony itself depends on it, and Home Assistant's Harmony integration runs on
 aioharmony. `test_assumptions.py` fails if this table and `assumptions.py` disagree.
