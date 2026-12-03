@@ -210,6 +210,23 @@ Logs are in `/var/log/mcp-server-harmony/server.log`. CI runs `deploy/alpine/smo
 stock `python:3.12-alpine` container: install, the test suite on musl, the service under OpenRC,
 and an MCP call over HTTP reaching a simulated hub.
 
+### In a container (optional)
+
+`deploy/docker/Dockerfile` builds a non-root image (user 10001) with the hub list in the `/data` volume:
+
+```sh
+docker build -f deploy/docker/Dockerfile -t mcp-server-harmony .
+docker run --rm -v harmony-data:/data mcp-server-harmony check --host <hub ip>    # once per hub
+docker run -d --name harmony -p 127.0.0.1:8713:8713 -v harmony-data:/data \
+  -e MCP_HTTP_BIND=0.0.0.0 -e CF_ACCESS_TEAM_DOMAIN=<team>.cloudflareaccess.com -e CF_ACCESS_AUD=<aud tag> \
+  mcp-server-harmony
+```
+
+Inside the container the server has to listen on `0.0.0.0`, which it refuses without the Access settings.
+The container needs TCP 8088 to each hub; `discover` (SSDP) only finds hubs with `--network host`. CI builds
+the image and checks that it runs as non-root and that `serve --http` answers `/healthz`
+(`deploy/docker/smoke-test.sh`).
+
 ## Configuration
 
 | Setting                  | Default                               | What it does                                                    |
