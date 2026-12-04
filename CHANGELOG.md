@@ -10,11 +10,13 @@
 
 ### Changed
 
+- The Alpine service starts the server with `python -m harmony_mcp` from the venv beside `run.sh`, and its init script uses `/opt/mcp-server-harmony/current` when it exists (release mode). A plain `install.sh` install behaves as before.
 - Every tool now has an authorization tier (`read`, `power-off`, `everyday` or `costly`; synced `remote.py`, shared `@tier`). None is costly, so no tool asks for confirmation. `harmony_power_off` is `power-off`, and so is `harmony_set_sleep_timer` when it sets a timer (cancelling is `everyday`); `harmony_send_command` is `everyday` because it can press any button, power-on included. The volume-up cap is separate from tiers.
 - **Behaviour change:** a Cloudflare Access service token now gets 403 unless its client ID is in `MCP_ALLOWED_SERVICE_TOKENS`, and automated callers get only `MCP_AUTOMATION_TIERS` (default `read,power-off`). People are unaffected.
 
 ### Added
 
+- Continuous deployment with [ha-deploy](https://github.com/SDNick484/ha-deploy)'s release mode: `deploy/app.toml` (the manifest), `deploy/release/build.sh` (an unprivileged build of one release), and a CI `release` job (`deploy/release/rehearse.sh`) that runs a real adopt, deploy, and rollback in an Alpine container. `python -m harmony_mcp` now runs the command line.
 - CI `audit` job: pip-audit scans the runtime dependencies for known vulnerabilities on every push, PR, and weekly run.
 - `deploy/docker/`: an optional non-root container (`Dockerfile`, `.dockerignore`), and a CI `docker` job that builds it and checks it serves (`smoke-test.sh`).
 - `GET /harmony/mcp/healthz`, the health check under the MCP path (the only one a tunnel routing `/harmony/mcp` reaches), and both health routes report the installed `commit` and `repo` from `/opt/mcp-server-harmony/COMMIT`, which `deploy/alpine/install.sh` now writes (pinning the default source to `main`'s current commit first). `remote.py` and the new `deploy/alpine/commit.sh` synced from mcp-server-shared a48209b.
