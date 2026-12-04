@@ -78,6 +78,13 @@ explain the reasoning behind non-obvious changes instead of only making them.
   aioharmony talks to; used by tests *and* `simulate`
 - `deploy/alpine/`: OpenRC service, install script and the container smoke test CI runs; same
   layout as mcp-server-webos's, so both can share an LXC
+- `deploy/app.toml`, `deploy/release/`: continuous deployment through ha-deploy's release mode (its
+  `docs/contract.md` is the format). `build.sh` builds one release unprivileged into `$HADEPLOY_OUT`
+  (a `--copies` venv and `run.sh`); `rehearse.sh` (the CI `release` job) runs a real adopt, deploy, and
+  rollback. The init script uses `/opt/mcp-server-harmony/current` when it exists. The state directory
+  (`config.json`, the hub list) is in the manifest's `data_dirs`, so a deploy snapshots it. A release is
+  built in one place and run from another, so nothing may start the server through
+  `venv/bin/mcp-server-harmony`: use `python -m harmony_mcp`.
 - `tests/`: `conftest.py` (`FakeHarmonyAPI` per hub for fast unit tests, fixtures loaded from the
   package; "Listen to Music" is on both hubs on purpose), `test_contract` (real aioharmony vs the
   fake hub over sockets), `test_catalog`, `test_channels`, `test_config`, `test_client`, `test_tools` (in-process

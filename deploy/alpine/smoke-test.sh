@@ -70,7 +70,7 @@ STEP='service user'
 # The process runs as the service user, not root. (busybox ps truncates user
 # names to 8 characters, so ask /proc for the owner of the server's process.)
 # shellcheck disable=SC2009
-pid=$(ps -o pid,args | grep '[m]cp-server-harmony serve' | awk 'NR==1 {print $1}')
+pid=$(ps -o pid,args | grep '[h]armony_mcp serve --http' | awk 'NR==1 {print $1}')
 [ -n "$pid" ] && [ "$(stat -c %U "/proc/$pid")" = mcp-harmony ]
 STEP='file modes'
 [ "$(stat -c '%a %U' $STATE)" = "700 mcp-harmony" ]

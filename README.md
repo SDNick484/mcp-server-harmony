@@ -210,6 +210,35 @@ Logs are in `/var/log/mcp-server-harmony/server.log`. CI runs `deploy/alpine/smo
 stock `python:3.12-alpine` container: install, the test suite on musl, the service under OpenRC,
 and an MCP call over HTTP reaching a simulated hub.
 
+#### Deployed on every merge (optional)
+
+`deploy/app.toml` is the manifest for [ha-deploy](https://github.com/SDNick484/ha-deploy)'s release
+mode, which deploys every merge to `main` whose checks passed and puts the previous release back if
+the new one does not come up reporting its commit on `/healthz`. It builds each commit as an
+unprivileged user with `deploy/release/build.sh` (a venv and `run.sh`, nothing else), installs it as
+`/opt/mcp-server-harmony/releases/<sha>`, and points `/opt/mcp-server-harmony/current` at it. The
+OpenRC script uses `current` when it exists and the plain install otherwise, so one host can move
+from `install.sh` to release mode without a reinstall: the settings in
+`/etc/mcp-server-harmony/env` and the hub list in `/var/lib/mcp-server-harmony` are never touched
+(the deployer snapshots the state directory before each deploy and restores it with a failed one).
+On the deploy host, once:
+
+```sh
+# as root, after `sh deploy/alpine/install.sh` has been run at some point (user, settings, service)
+vim /etc/ha-deploy/projects.conf      # this server's line: mode=release repo=... user=mcp-harmony health=...
+rc-service ha-deploy reload
+su -s /bin/sh deploy -c 'git -C /srv/mcp/mcp-server-harmony pull --ff-only'
+su -s /bin/sh deploy -c 'ha-deploy adopt mcp-harmony --sha "$(git -C /srv/mcp/mcp-server-harmony rev-parse HEAD)"'
+rc-update add mcp-server-harmony default
+```
+
+From then on, run the one-off commands from the release:
+`su -s /bin/sh mcp-harmony -c 'HARMONY_CONFIG_DIR=/var/lib/mcp-server-harmony /opt/mcp-server-harmony/current/venv/bin/python -m harmony_mcp check --host <hub ip>'`.
+
+The CI `release` job (`deploy/release/rehearse.sh`) runs that adoption with the real deployer in an
+`alpine:3.24` container, then a deploy of a second commit, and a deploy of a commit that cannot start,
+which must end with the previous release running again.
+
 ### In a container (optional)
 
 `deploy/docker/Dockerfile` builds a non-root image (user 10001) with the hub list in the `/data` volume:

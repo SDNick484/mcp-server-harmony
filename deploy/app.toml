@@ -1,0 +1,30 @@
+# What ha-deploy's release mode needs to deploy this repo on every green merge to main
+# (https://github.com/SDNick484/ha-deploy, docs/contract.md). Nothing here is host specific: the
+# health URL and the pins this file must stay inside are in the deploy host's own registry.
+# deploy/release/rehearse.sh (the CI `release` job) runs a real adopt, deploy, and rollback with it.
+schema = 1
+service_user = "mcp-harmony"
+services = ["mcp-server-harmony"]
+# python3 and py3-pip build and run the venv. Every dependency ships a musl wheel, so no compiler.
+apk_packages = ["python3", "py3-pip"]
+# The service user's home and working directory: config.json (the hub list, HARMONY_CONFIG_DIR) and
+# the small history.jsonl and feedback.jsonl beside it. The server cannot work without the hub list,
+# so it is snapshotted whole and restored with a failed deploy.
+data_dirs = ["/var/lib/mcp-server-harmony"]
+build = ["sh", "deploy/release/build.sh"]
+health_timeout_s = 60
+# Changes to these alone don't change what runs, so they don't need a deploy.
+ignore_paths = [
+    ".dockerignore",
+    ".github",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "HARDWARE_VALIDATION.md",
+    "README.md",
+    "deploy/docker",
+    "scripts",
+    "tests",
+]
+
+[init_scripts]
+mcp-server-harmony = "deploy/alpine/mcp-server-harmony.initd"

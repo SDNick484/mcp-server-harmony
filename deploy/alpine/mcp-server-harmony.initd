@@ -10,8 +10,15 @@ description="MCP server for Logitech Harmony Hubs, over Streamable HTTP"
 
 # supervise-daemon restarts the server if it exits (respawn_* below).
 supervisor="supervise-daemon"
-# run.sh loads /etc/mcp-server-harmony/env, then execs `mcp-server-harmony serve --http`.
-command="/opt/mcp-server-harmony/run.sh"
+# run.sh loads /etc/mcp-server-harmony/env, then execs `python -m harmony_mcp serve --http`.
+# Under ha-deploy's release mode (deploy/app.toml) the code is the release that
+# /opt/mcp-server-harmony/current points at; after a plain install.sh it is in
+# /opt/mcp-server-harmony itself.
+if [ -x /opt/mcp-server-harmony/current/run.sh ]; then
+	command="/opt/mcp-server-harmony/current/run.sh"
+else
+	command="/opt/mcp-server-harmony/run.sh"
+fi
 command_user="mcp-harmony:mcp-harmony"
 directory="/var/lib/mcp-server-harmony"
 output_log="/var/log/mcp-server-harmony/server.log"
