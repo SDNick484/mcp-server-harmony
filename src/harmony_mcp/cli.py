@@ -13,7 +13,7 @@ doctor     check each hub layer by layer and say what failed (doctor.py);
            --dump writes redacted fixtures from your real hubs.
 simulate   run wire-level fake hubs (sim/fake_hub.py) on 127.0.0.1 and
            127.0.0.2, so everything above works without hardware; --ng adds a
-           Harmony-NG hub (sim/fake_ng.py, /health only) on 127.0.0.3.
+           Harmony-NG hub (sim/fake_ng_hub.py, its 8089 API) on 127.0.0.3.
 export     write each hub's setup to files you keep (export.py): its raw
            config as JSON and a worksheet for rebuilding it on another remote.
 
@@ -30,6 +30,7 @@ import contextlib
 import json
 import logging
 import os
+import secrets
 import sys
 from pathlib import Path
 
@@ -58,7 +59,7 @@ async def harmony_ng_refusal(hub: HubSettings, settings: Settings) -> str | None
     fw = await firmware.probe(hub.host, port=settings.ng_port or NG_PORT)
     if not fw.is_harmony_ng and hub.backend == "auto":
         return None
-    return firmware.not_supported(hub.name or hub.host, fw.version, last=fw, configured=hub.backend == "harmony-ng")
+    return firmware.cli_refusal(hub.name or hub.host, fw.version, last=fw, configured=hub.backend == "harmony-ng")
 
 
 async def _check_one(hub: HubSettings, settings: Settings) -> bool:
@@ -212,7 +213,7 @@ SIM_NG = ("Office", "127.0.0.3")
 
 async def _cmd_simulate(args: argparse.Namespace, ready: asyncio.Event | None = None) -> int:
     from .sim.fake_hub import FakeHub, load_fixture
-    from .sim.fake_ng import FakeHarmonyNg
+    from .sim.fake_ng_hub import FakeHarmonyNg
 
     fakes = [
         FakeHub(load_fixture(fixture), name=name, host=host, port=args.port, remote_id=rid, step_delay=args.step_delay)
@@ -220,7 +221,18 @@ async def _cmd_simulate(args: argparse.Namespace, ready: asyncio.Event | None = 
     ]
     # getattr: a Namespace built by hand (the tests) may predate --ng.
     ng_port: int = getattr(args, "ng_port", NG_PORT)
-    ng = FakeHarmonyNg(name=SIM_NG[0], host=SIM_NG[1], port=ng_port) if getattr(args, "ng", False) else None
+    # A made-up token for this run only: the fake hub has authentication on, as a real one should.
+    ng = (
+        FakeHarmonyNg(
+            name=SIM_NG[0],
+            host=SIM_NG[1],
+            port=ng_port,
+            token="pat_" + secrets.token_hex(16),
+            step_delay=args.step_delay,
+        )
+        if getattr(args, "ng", False)
+        else None
+    )
     try:
         for f in fakes:
             await f.start()
@@ -241,21 +253,27 @@ async def _cmd_simulate(args: argparse.Namespace, ready: asyncio.Event | None = 
     if cfg_dir is not None:
         cfg_dir.mkdir(parents=True, exist_ok=True)
         hubs: list[dict[str, str]] = [{"host": f.host} for f in fakes]
-        if ng is not None:
-            hubs.append({"host": ng.host, "name": ng.name})
+        if ng is not None and ng.token is not None:
+            hubs.append({"host": ng.host, "name": ng.name, "token": ng.token})
         doc: dict[str, object] = {"protocol": "WEBSOCKETS", "hubs": hubs}
         if args.port != 8088:
             doc["port"] = args.port
         if ng is not None and ng.port != NG_PORT:
             doc["ng_port"] = ng.port
-        (cfg_dir / "config.json").write_text(json.dumps(doc, indent=2) + "\n")
+        path = cfg_dir / "config.json"
+        # Owner-only from the start, as save_hub writes it: with --ng it holds a token.
+        path.touch(mode=0o600, exist_ok=True)
+        path.chmod(0o600)
+        path.write_text(json.dumps(doc, indent=2) + "\n")
     print("Fake Harmony hubs (verified-against-nothing: they implement the protocol as aioharmony expects it):")
     for f in fakes:
         print(
             f"  {f.name:<12} {f.host}:{f.port}  activities: {', '.join(a['label'] for a in f.config['activity'][1:])}"
         )
     if ng is not None:
-        print(f"  {ng.name:<12} {ng.host}:{ng.port}  Harmony-NG {ng.version} (/health only: shown, never connected)")
+        acts = ", ".join(a["name"] for a in ng.activities)
+        where = "its token is in config.json" if cfg_dir is not None else "pass --write-config to get its token"
+        print(f"  {ng.name:<12} {ng.host}:{ng.port}  Harmony-NG {ng.version}, activities: {acts} ({where})")
     target = cfg_dir or config_dir()
     print(f"\nIn another terminal:\n  HARMONY_CONFIG_DIR={target} mcp-server-harmony doctor")
     print(f"  HARMONY_CONFIG_DIR={target} mcp-server-harmony serve      # or add it to Claude Code/Desktop")
@@ -272,6 +290,8 @@ async def _cmd_simulate(args: argparse.Namespace, ready: asyncio.Event | None = 
                 print("Dropping all connections (--flaky)")
                 for f in fakes:
                     await f.drop_connections()
+                if ng is not None:
+                    await ng.drop()
     finally:
         for f in fakes:
             await f.stop()
@@ -403,8 +423,8 @@ def build_parser() -> argparse.ArgumentParser:
     sim.add_argument("--step-delay", type=float, default=0.4, help="seconds per device while an activity starts")
     sim.add_argument("--write-config", metavar="DIR", help="write a config.json pointing at the fake hubs to DIR")
     sim.add_argument("--flaky", type=float, metavar="SECONDS", help="drop every connection every SECONDS")
-    sim.add_argument("--ng", action="store_true", help="also run a Harmony-NG hub (its /health only) on 127.0.0.3")
-    sim.add_argument("--ng-port", type=int, default=NG_PORT, help="port for the Harmony-NG hub's /health (8089)")
+    sim.add_argument("--ng", action="store_true", help="also run a Harmony-NG hub (its 8089 API) on 127.0.0.3")
+    sim.add_argument("--ng-port", type=int, default=NG_PORT, help="port for the Harmony-NG hub's API (8089)")
     return parser
 
 

@@ -31,9 +31,10 @@ from aioharmony.harmonyapi import HarmonyAPI
 
 from .catalog import Activity, Command, Device
 from .channels import favorite
-from .client import ApiFactory, HarmonyError, HubClient, Prober
+from .client import ApiFactory, HarmonyError, HubClient, NgFactory, Prober
 from .config import Settings, config_dir
 from .history import HISTORY_FILE, History
+from .ng_client import NgApi
 
 T = TypeVar("T")
 log = logging.getLogger(__name__)
@@ -68,6 +69,7 @@ class HubRegistry:
         api_factory: ApiFactory = HarmonyAPI,
         history: History | None = None,
         probe: Prober | None = None,
+        ng_factory: NgFactory = NgApi,
     ) -> None:
         self.settings = settings
         # One record for every hub (history.py). Tests pass their own, with a fake clock and a temp file.
@@ -87,6 +89,10 @@ class HubRegistry:
                 volume_up_limit=settings.volume_up_limit,
                 probe=probe,  # None: firmware.probe (the firmware check before 8088 is used; firmware.py)
                 ng_port=settings.ng_port,
+                # Every hub gets the same HubClient: the backend (aioharmony on 8088, or Harmony-NG's own API) is
+                # the connection behind it, chosen when the firmware is known, which for an `auto` hub can change
+                # while the server runs. So the guards, the timer and history never move between objects.
+                ng_factory=ng_factory,
             )
             for h in settings.hubs
         ]
@@ -159,12 +165,29 @@ class HubRegistry:
         return match[:1]
 
     def _offline_note(self, pool: list[HubClient]) -> str:
-        ng = [h.name for h in pool if h.backend == "harmony-ng"]
-        offline = [h.name for h in pool if not h.available and h.backend != "harmony-ng"]
+        blocked = [h.name for h in pool if not h.available and h.problem is not None]
+        offline = [h.name for h in pool if not h.available and h.problem is None]
         note = f" ({_list(offline)} not connected, so its names are unknown.)" if offline else ""
-        if ng:
-            note += f" ({_list(ng)} runs Harmony-NG, which this server can't use yet; see harmony_get_status.)"
+        if blocked:
+            note += f" ({_list(blocked)} can't be used right now; harmony_get_status says why.)"
         return note
+
+    @staticmethod
+    def activity_buttons(h: HubClient, activity: Activity) -> tuple[Command, ...]:
+        """The buttons an activity routes, for "send through the running activity". Refused on Harmony-NG.
+
+        A Harmony-NG activity names its devices and its start and stop sequences, but no button routing
+        (docs/API.md 4.1, 4.6; its remotes' key maps are separate, per remote, and admin-only). Picking a device
+        for "volume up" from that would be a guess, and a guess is the wrong device: so the caller names one.
+        """
+        if h.catalog.origin == "harmony-ng":
+            names = [h.catalog.device_name(i) for i in activity.device_ids]
+            raise HarmonyError(
+                f"{h.name} runs Harmony-NG, whose activities don't say which device gets which button, so this "
+                f"server can't send through {activity.name}. Name the device (device=...)"
+                + (f": {activity.name} uses {_list(names)}." if names else ".")
+            )
+        return activity.commands
 
     def _one(
         self,
@@ -235,18 +258,22 @@ class HubRegistry:
         """
         if target is None:
             running_hub, running = self.running(hub)
-            return running_hub, f"activity {running.name}", running.commands
+            return running_hub, f"activity {running.name}", self.activity_buttons(running_hub, running)
         target, hub = self.qualify(
             target, hub, lambda h, n: h.catalog.activity(n) is not None or h.catalog.device(n) is not None
         )
         pool = self.candidates(hub)
         hits: list[tuple[HubClient, str, tuple[Command, ...]]] = []
+        activities: dict[int, Activity] = {}  # index in hits -> the activity it is, for the Harmony-NG refusal
         for h in pool:
             if (a := h.catalog.activity(target)) is not None:
+                activities[len(hits)] = a
                 hits.append((h, f"activity {a.name}", a.commands))
             if (d := h.catalog.device(target)) is not None:
                 hits.append((h, f"device {d.name}", d.commands))
         if len(hits) == 1:
+            if 0 in activities:
+                self.activity_buttons(hits[0][0], activities[0])  # refuses on Harmony-NG
             return hits[0]
         if hits:
             where = _list([f"{h.name} ({what})" for h, what, _ in hits])

@@ -18,16 +18,26 @@ explain the reasoning behind non-obvious changes instead of only making them.
   a problem never echoes it; a readable-by-others `config.json` with a token is a problem); validated into
   `Settings.problems`. `save_hub` keeps every key of a hub's entry but `name` as written, and writes 0600
 - `src/harmony_mcp/catalog.py`: the hub's config parsed into `Activity`/`Device`/`Command`;
-  this is the allow-list. Pure data, no I/O
+  this is the allow-list. Pure data, no I/O. `Catalog.origin` is `harmony-ng` for one built from Harmony-NG's
+  inventory (`ng_client.catalog_from_ng`): no activity buttons, no fixit, `Activity.device_ids` instead
 - `src/harmony_mcp/firmware.py`: stock or Harmony-NG. `probe` (one `GET :8089/health`, 2 s, no redirects, body capped
   at 4 KB; only `service == "hub_daemon"` is Harmony-NG, everything else stock, ASSUMPTION H-NG-HEALTH), `Firmware`
-  (kind, version, detail without an address), and `not_supported`, the one refusal sentence for a Harmony-NG hub. Callers
-  use `firmware.probe` at call time so conftest's autouse stub (every hub stock) reaches them; `test_firmware` keeps
-  the real one. Melodious has nothing on the hub's 8089. The native backend (8089 with the token) replaces the
-  refusal: `HubClient._hold_harmony_ng` is where it would connect
+  (kind, version, detail without an address), and the sentences a Harmony-NG hub's `problem` is made of: `needs_token`,
+  `token_refused` (and `cli_refusal` for `check`/`export`), all ending in `TOKEN_HOWTO`. Callers use `firmware.probe`
+  at call time so conftest's autouse stub (every hub stock) reaches them; `test_firmware` keeps the real one.
+  Melodious has nothing on the hub's 8089
+- `src/harmony_mcp/ng_client.py`: the native Harmony-NG backend. `NgApi` takes HarmonyAPI's place behind `HubClient`
+  (connect, close, start_activity -> (ok, msg) once the transition is over, send_commands -> refused presses, the same
+  callbacks, `current_activity`, `name`, `fw_version`) plus `catalog`, `transition`, `refresh()`, `ping()`,
+  `auth_failed`. REST reads and one WebSocket, token only in the session's `Authorization` header; a trace hook makes
+  every request (the WebSocket's too: aiohttp's ws_connect follows redirects by default) refuse a redirect; 401/403 is
+  `NgAuthError` and never retried. `_apply_state` is the one place pushed/re-read state lands; `_Waiter` is one start
+  of ours waiting for its settle (refuses only after its ack, and ignores settles while queued). `_frames` turns
+  aioharmony's press list into send_command frames. `UNKNOWN_TARGET` (-2) is a start begun elsewhere before the hub
+  named it. Every wire claim is an `H-NG-*` assumption
 - `src/harmony_mcp/client.py`: `HubClient`, one hub's long-lived connection plus pushed-state cache;
   re-reads state after a reconnect; `_connect_forever` restarts a crashed connection cycle with backoff;
-  `ping()` is an active round trip (a full `refresh_info_from_hub`, so not for every request);
+  `ping()` is an active round trip (stock: a full `refresh_info_from_hub`, so not for every request; Harmony-NG: one WebSocket ping);
   `last_connected_at`/`reconnect_count` are diagnostics, not in `Status`; rate limits per hub; `stop()`
   ends its tasks (the sleep timer's too) with `stop_task`. `Status` was kept stable on purpose; the
   additions are `sleep_timer`/`last_sleep_timer`, because only `get_status` can tell the model a timer fired, and
@@ -36,11 +46,17 @@ explain the reasoning behind non-obvious changes instead of only making them.
   strong. Backend: `_detect` probes an `auto` hub at startup, before each `_establish` retry, after a drop
   (`_watch_while_down`, backoff from `probe_retry`) and on a reconnect (`_confirming` makes `_require` refuse until
   `_resync` has asked); Harmony-NG closes the aioharmony API (`_switch_to_harmony_ng`, its own reconnects would find
-  the shim) and runs `_hold_harmony_ng`. `_seen_ng` is sticky: never back to 8088 without a restart. `stock` never
-  probes; `harmony-ng` probes only for the version. Never fall back to 8088 silently
+  the shim) and runs `_run_harmony_ng`: `NgApi` from `ng_factory` with the hub's token, or `_hold_harmony_ng` (no
+  token, or `_ng_refused`). `_seen_ng` is sticky: never back to 8088 without a restart. `stock` never probes;
+  `harmony-ng` probes only for the version. Never fall back to 8088 silently. Both backends share every guard; the
+  `isinstance(api, NgApi)` branches are only where the catalog comes from (`_catalog_of`), how state is re-read
+  (`ping`, `_resync`), `starting_id` after a read (`api.transition`), and the `sent` wording. One `HubClient` per
+  hub for its whole life, on purpose: an `auto` hub can change backend while running, and the timer and history
+  must not move between objects
 - `src/harmony_mcp/hubs.py`: `HubRegistry`, all the hubs, the rule for which one a call means,
   hub-qualified refs (`Den/Watch TV`), the first-call startup grace, bounded shutdown,
-  `healthy_count`/`status_summary` (from `available`; they send nothing)
+  `healthy_count`/`status_summary` (from `available`; they send nothing); `activity_buttons` is the one refusal of
+  "through the running activity" on Harmony-NG (`server.harmony_fix_device` refuses there too, before anything else)
 - `src/harmony_mcp/server.py`: MCP tools, resources and prompts (`MCPServer` from `mcp` 2.x). No tool returns
   the raw config on purpose (tens of KB the model can't use); `harmony_describe_activity` is the useful part
 - `src/harmony_mcp/export.py`: `describe_activity` (one activity's devices with expected power/input from its
@@ -87,13 +103,16 @@ explain the reasoning behind non-obvious changes instead of only making them.
   `python scripts/sync_shared.py --update` here and commit the files together with `shared.lock`.
   `python scripts/sync_shared.py --check` (CI's `shared-drift` job) fails on any difference from the
   locked commit; a weekly scheduled run also fails once mcp-server-shared `main` has moved past it.
-- `doctor.py` prints each hub's backend and stops at a failed `firmware` check for a Harmony-NG hub (no tcp step: 8088 is
-  not touched); `check` and `export` leave such a hub alone (`cli.harmony_ng_refusal`), and `check` doesn't save it
+- `doctor.py` prints each hub's backend; a Harmony-NG hub is checked on 8089 instead of 8088 (`firmware`, `token`,
+  `api`, `catalog` through a short-lived `NgApi`; no tcp step, `--dump` writes nothing for it); `check` and `export`
+  leave such a hub alone (`cli.harmony_ng_refusal`, `firmware.cli_refusal`), and `check` doesn't save it
 - `src/harmony_mcp/discovery.py` (SSDP), `doctor.py`, `cli.py`: `serve` (default), `check`,
   `call`, `discover`, `doctor`, `simulate`, `export`; `cli.check_health` is `serve --http`'s `/healthz` (any hub
   `available`; a bare bool, since `/healthz` is answered before the Access check)
 - `src/harmony_mcp/sim/fake_hub.py` + `fixtures/`: a wire-level fake hub (aiohttp) that the real
-  aioharmony talks to; used by tests *and* `simulate`. `sim/fake_ng.py`: Harmony-NG's `/health` only (`simulate --ng`,
+  aioharmony talks to; used by tests *and* `simulate`. `sim/fake_ng_hub.py` + `fixtures/office_ng.json`: the 8089 API
+  and WebSocket `NgApi` uses, with auth (`token=None` is auth off); helpers play the remote (`remote_start`), a blip
+  (`drop`), a revoked token (`revoke`), a web UI edit (`push_config_changed`), a slow device (`gate`) (`simulate --ng`,
   Office on 127.0.0.3)
 - `deploy/alpine/`: OpenRC service, install script and the container smoke test CI runs; same
   layout as mcp-server-webos's, so both can share an LXC
@@ -113,7 +132,9 @@ explain the reasoning behind non-obvious changes instead of only making them.
   `test_logsafe`, `test_tasks`, `test_export`,
   `test_sleep_timer`, `test_fix_device` (every refusal checks nothing was pressed), `test_feedback_tool` (the switch, the
   tool's contract, scrubbing, a failed write), `test_firmware` (the probe on real sockets, Melodious's answers, backend
-  and token, conversion while running, mixed hubs, the token never shown). Async tests use anyio's plugin.
+  and token, conversion while running, mixed hubs, the token never shown), `test_ng_client` (`NgApi` against the fake
+  over sockets), `test_ng_contract` (every tool on a Harmony-NG hub through MCP). The Harmony-NG fake runs on
+  127.0.0.1 with its own port, so those run without extra loopback addresses. Async tests use anyio's plugin.
 
 ## Rules for changes
 
@@ -185,6 +206,17 @@ explain the reasoning behind non-obvious changes instead of only making them.
 - After an automatic reconnect it does *not* re-read the current activity or config; `HubClient`
   calls `refresh_info_from_hub()` itself (`_resync`).
 - At DEBUG it logs every payload sent and received (`call -v` / `doctor -v` show the frames).
+
+## Harmony-NG facts the code depends on (docs/API.md at v4.0.0; all `H-NG-*`, simulator-only)
+
+- Everything but `/health` wants the token; `user` role suffices for what we do. A 401/403 on the WebSocket upgrade
+  is a refused upgrade, not a socket. After v4.0.0 the hub also closes a socket (1008) whose token is revoked.
+- `activity_state`: 0 idle (activity -1), 1 starting (activity is still the *previous* one), 2 running, 3 stopping;
+  it is pushed on every change and is the first frame's (`snapshot`) too. Nothing is replayed after a reconnect.
+- A start or power off while a transition runs is *queued* by the hub, not refused (our busy guard refuses first);
+  `force` power off therefore waits behind a running start on Harmony-NG.
+- `send_command` acks when the job is taken, not when it is done; one device per frame.
+- Activities route no buttons and have no fixit; key maps live per remote and are admin-only, so we never read them.
 
 ## Status
 

@@ -13,14 +13,11 @@ stock hub, or Melodious, has nothing on 8089), a timeout, a redirect (never foll
 isn't JSON or is too big, another service's JSON. Wrong in that direction costs a connection attempt
 on 8088 that fails like any unreachable hub; wrong in the other would mean talking to the wrong API.
 
-What this module does not do: talk to Harmony-NG's API. That is the native backend, a later change;
-until it exists, ``not_supported`` is the one sentence a Harmony-NG hub answers every request with.
-
-Three seams for that change, each in one place:
-  - the probe and its result: ``probe`` and ``Firmware``, here;
-  - the per-hub settings: ``HubSettings.backend`` and ``HubSettings.token`` (config.py);
-  - the refusal: ``not_supported`` here, raised by ``HubClient._require`` and shown as ``problem`` in
-    ``harmony_get_status``, while ``HubClient._hold_harmony_ng`` keeps the version fresh.
+What this module does not do: talk to Harmony-NG's API beyond /health. That is the native backend,
+ng_client.py, which HubClient connects once this module says a hub runs Harmony-NG. Here are the
+sentences a Harmony-NG hub's ``problem`` is made of when that can't happen: ``needs_token`` (no token
+in config.json) and ``token_refused`` (the hub answered 401 or 403), and ``cli_refusal`` for the CLI
+commands that only speak the Logitech protocol (``check``, ``export``).
 """
 
 from __future__ import annotations
@@ -61,21 +58,22 @@ class Firmware:
         return self.kind == "harmony-ng"
 
 
-def _url_host(host: str) -> str:
+def url_host(host: str) -> str:
+    """`host` as it goes in a URL: an IPv6 address in brackets."""
     return f"[{host}]" if ":" in host else host
 
 
-async def _read_capped(resp: aiohttp.ClientResponse) -> bytes | None:
-    """The body, or None when it is longer than MAX_BODY (only MAX_BODY + 1 bytes are ever read)."""
-    if resp.content_length is not None and resp.content_length > MAX_BODY:
+async def read_capped(resp: aiohttp.ClientResponse, limit: int = MAX_BODY) -> bytes | None:
+    """The body, or None when it is longer than `limit` (only `limit` + 1 bytes are ever read)."""
+    if resp.content_length is not None and resp.content_length > limit:
         return None
     body = bytearray()
-    while len(body) <= MAX_BODY:
-        chunk = await resp.content.read(MAX_BODY + 1 - len(body))
+    while len(body) <= limit:
+        chunk = await resp.content.read(limit + 1 - len(body))
         if not chunk:
             break
         body += chunk
-    return None if len(body) > MAX_BODY else bytes(body)
+    return None if len(body) > limit else bytes(body)
 
 
 def _verdict(body: bytes, port: int) -> Firmware:
@@ -96,7 +94,7 @@ async def probe(host: str, *, port: int = NG_PORT, timeout: float = PROBE_TIMEOU
     Callers look this up as ``firmware.probe`` at call time, so tests can swap it (conftest.py does, so
     no test sends a probe to a documentation address by accident).
     """
-    url = f"http://{_url_host(host)}:{port}/health"
+    url = f"http://{url_host(host)}:{port}/health"
     try:
         async with (
             asyncio.timeout(timeout),
@@ -107,7 +105,7 @@ async def probe(host: str, *, port: int = NG_PORT, timeout: float = PROBE_TIMEOU
             if resp.status != 200:
                 # A redirect lands here too: allow_redirects=False, so a 3xx is the answer, not a hop.
                 return Firmware("stock", detail=f"port {port} answered /health with HTTP {resp.status}")
-            body = await _read_capped(resp)
+            body = await read_capped(resp)
     except TimeoutError:
         return Firmware("stock", detail=f"no answer on port {port} within {timeout:g} s")
     except aiohttp.ClientConnectorError as exc:
@@ -122,23 +120,60 @@ async def probe(host: str, *, port: int = NG_PORT, timeout: float = PROBE_TIMEOU
     return _verdict(body, port)
 
 
-def not_supported(name: str, version: str | None, *, last: Firmware | None = None, configured: bool = False) -> str:
-    """Why a Harmony-NG hub can't be used yet, and the opt-in alternative. The one refusal, everywhere.
+# How to get a token, said the same way everywhere (docs/API.md 11, 11.3 and 11.6 at v4.0.0). Role "user" is
+# enough for everything this server does (11.5: status, inventory, activities, start, power off, ir-send).
+TOKEN_HOWTO = (
+    "To create one, turn authentication on at the hub (Harmony-NG's web UI, System page, User Accounts & Access "
+    "Control), then ask the hub for a personal access token with role user: curl -u <admin account> -H "
+    '"Content-Type: application/json" -d \'{"name": "mcp-server-harmony", "role": "user"}\' '
+    "http://<hub>:8089/api/auth/tokens (curl asks for the password). Put the pat_... value it answers in "
+    'config.json as "token" for this hub, keep the file readable only by you, and restart the server (see the '
+    "README, Harmony-NG hubs)."
+)
 
-    `version` is the last one the hub reported (None if it never answered); `last` is the latest probe,
-    which for a hub set to "harmony-ng" in config.json may say it didn't answer as one just now.
-    """
+
+def _head(name: str, version: str | None, last: Firmware | None, configured: bool) -> str:
     if configured:
         head = f'{name} is set to "backend": "harmony-ng" in config.json'
         if version:
             head += f" and runs Harmony-NG {version}"
         if last is not None and not last.is_harmony_ng:
             head += f" (its Harmony-NG API didn't answer just now: {last.detail})"
-    else:
-        head = f"{name} runs Harmony-NG {version or '(version not reported)'}"
+        return head
+    return f"{name} runs Harmony-NG {version or '(version not reported)'}"
+
+
+def needs_token(name: str, version: str | None, *, last: Firmware | None = None, configured: bool = False) -> str:
+    """Why a Harmony-NG hub without a token can't be used, and how to fix it. HubClient's ``problem`` for it.
+
+    `version` is the last one the hub reported (None if it never answered); `last` is the latest probe,
+    which for a hub set to "harmony-ng" in config.json may say it didn't answer as one just now.
+    """
     return (
-        f"{head}. This server can't use Harmony-NG's own API (port 8089) yet: the native backend is not there yet, "
-        "and it never falls back to the Logitech protocol on its own. To use this hub now, turn on Harmony-NG's "
-        'Logitech protocol shim on the hub and set "backend": "stock" for it in config.json. The shim (port '
-        "8088) has no authentication: anyone on the network can then control the hub (see the README)."
+        f"{_head(name, version, last, configured)}. This server uses Harmony-NG's own API (port 8089) with a "
+        "personal access token, and config.json has none for this hub. It never falls back to the Logitech "
+        f"protocol on 8088 on its own. {TOKEN_HOWTO}"
+    )
+
+
+def token_refused(name: str, status: int) -> str:
+    """The hub answered 401 or 403 to this server's token. Not retried: the same token will be refused again."""
+    why = (
+        "it may be mistyped, revoked, or its account deleted"
+        if status == 401
+        else "its role may not allow what this server asked"
+    )
+    return (
+        f"{name} runs Harmony-NG and refused this server's token (HTTP {status}): {why}. This server won't retry "
+        f"with it until it is restarted. {TOKEN_HOWTO}"
+    )
+
+
+def cli_refusal(name: str, version: str | None, *, last: Firmware | None = None, configured: bool = False) -> str:
+    """Why `check` and `export` leave a Harmony-NG hub alone: they only speak the Logitech protocol on 8088."""
+    return (
+        f"{_head(name, version, last, configured)}. `check` and `export` speak only the Logitech protocol "
+        "(port 8088), which this server never uses on a Harmony-NG hub on its own: its shim there has no "
+        'authentication. Add the hub to config.json with its personal access token ("token") and run `doctor` '
+        "to check it; the server then uses Harmony-NG's own API (see the README, Harmony-NG hubs)."
     )

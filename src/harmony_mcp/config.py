@@ -97,7 +97,7 @@ class HubSettings:
     channels: dict[str, str] = field(default_factory=dict)
     # "auto" asks the hub at startup and after a connection failure (firmware.py); "stock" never asks.
     backend: BackendSetting = "auto"
-    # Harmony-NG's personal access token, for its own API (the native backend, not there yet). Kept out
+    # Harmony-NG's personal access token, for its own API (ng_client.py, the Authorization header). Kept out
     # of repr, so a log line or a traceback that prints the settings can't carry it.
     token: str | None = field(default=None, repr=False)
 

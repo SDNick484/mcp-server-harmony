@@ -43,6 +43,12 @@ reads it, so this shape comes from other projects' published config dumps)::
 
 It is parsed into ``Activity.expected``, and only ever *reported* (the
 describe tool, ``export``): nothing is sent because of it.
+
+A Harmony-NG hub (ng_client.py) has no such config: its inventory lists devices with
+flat command lists, and its activities name their devices and start and stop sequences,
+with no button groups and no fixit. ``ng_client.catalog_from_ng`` builds the same
+``Catalog`` from it, marked ``origin="harmony-ng"``, so whatever needs the stock-only parts
+(an activity's buttons, its expected states) can say so instead of finding nothing.
 """
 
 from __future__ import annotations
@@ -121,6 +127,9 @@ class Activity:
     # None means "unknown": the activity had no fixit, or one we couldn't read. An empty
     # tuple never stands for that, so "unknown" can't be mistaken for "involves nothing".
     expected: tuple[ExpectedState, ...] | None = field(default=None, repr=False)
+    # The devices the activity names outright (Harmony-NG's deviceIds). A stock config names them only
+    # through fixit and its buttons, so this stays empty there.
+    device_ids: tuple[int, ...] = field(default=(), repr=False)
 
 
 def norm(name: str) -> str:
@@ -227,6 +236,9 @@ class Catalog:
 
     activities: tuple[Activity, ...] = ()
     devices: tuple[Device, ...] = ()
+    # Where it was read from: a Logitech config ("stock", from_config), or a Harmony-NG inventory
+    # (ng_client.catalog_from_ng), which has no activity buttons and no fixit.
+    origin: Literal["stock", "harmony-ng"] = "stock"
 
     @classmethod
     def from_config(cls, config: dict[str, Any] | None) -> Catalog:
@@ -301,12 +313,12 @@ class Catalog:
         """Every device the activity involves, with its expected state.
 
         From the hub's fixit when there is one, plus any device the activity's buttons
-        route to that fixit left out ("unknown", not assumed on). Without a fixit, only
-        the routed devices, all "unknown". Ordered like the hub's device list.
+        route to, or names (Harmony-NG), that fixit left out ("unknown", not assumed on).
+        Without a fixit, only those, all "unknown". Ordered like the hub's device list.
         """
         known = {e.device_id: e for e in activity.expected or ()}
         routed = {c.device_id for c in activity.commands}
-        ids = set(known) | routed
+        ids = set(known) | routed | set(activity.device_ids)
         order = {d.device_id: i for i, d in enumerate(self.devices)}
         return tuple(
             known.get(i, ExpectedState(i, "unknown")) for i in sorted(ids, key=lambda i: (order.get(i, len(order)), i))

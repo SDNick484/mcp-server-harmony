@@ -16,10 +16,18 @@ connect/disconnect callbacks.
 
 Before any of that, the hub's firmware decides whether 8088 is used at all
 (firmware.py). A hub set to (or found running) Harmony-NG is never connected
-over 8088: it is held unavailable, with a ``problem`` that says why, until the
-native backend exists. An ``auto`` hub is asked at startup, before every
+over 8088: it is connected through its own API instead (ng_client.py, port 8089,
+with the hub's token), or, without a usable token, held unavailable with a
+``problem`` that says why. An ``auto`` hub is asked at startup, before every
 connection retry, after a drop and before a reconnect is trusted, so a hub
 converted while the server runs is noticed without a restart.
+
+Either way this class is the one that decides: the busy guard, rate limits, dry
+run, the sleep timer and history are written once, here. Only the connection
+object behind ``_api`` differs: aioharmony's HarmonyAPI, or ng_client.NgApi, which
+offers the same small surface (connect, close, start_activity, send_commands,
+current_activity, name, fw_version, the same callbacks). The few places that
+differ (where the catalog comes from, how state is re-read) say so.
 """
 
 from __future__ import annotations
@@ -62,6 +70,7 @@ from .limits import (
     VOLUME_UP_WINDOW,
 )
 from .logsafe import mask_ip
+from .ng_client import UNKNOWN_TARGET, NgApi, NgAuthError, NgError
 from .ratelimit import TokenBucket, WindowLimit, refusal
 from .tasks import spawn_task, stop_task
 
@@ -107,10 +116,10 @@ class Status(TypedDict):
     host: str
     reachable: bool
     # "stock": Logitech's protocol on 8088 (stock firmware, Melodious, or Harmony-NG's shim by choice);
-    # "harmony-ng": Harmony-NG's own API, which this server can't use yet (see problem). Null until known.
+    # "harmony-ng": Harmony-NG's own API on 8089, with the hub's token. Null until known.
     backend: Literal["stock", "harmony-ng"] | None
     # Null when nothing is wrong that this server knows of beyond reachable; otherwise why the hub can't be
-    # used, in a sentence for the user (a Harmony-NG hub, until the native backend exists).
+    # used, in a sentence for the user (a Harmony-NG hub without a token, or whose token was refused).
     problem: str | None
     firmware: str | None
     power: Literal["on", "off"] | None
@@ -148,6 +157,8 @@ class Outcome:
 ApiFactory = Callable[..., Any]
 # Asks a hub which firmware it runs: firmware.probe's signature, (host, *, port) -> Firmware.
 Prober = Callable[..., Awaitable[Firmware]]
+# Builds a Harmony-NG connection: NgApi(host, token=, port=, callbacks=). Tests may pass their own.
+NgFactory = Callable[..., NgApi]
 
 
 class HubClient:
@@ -203,6 +214,7 @@ class HubClient:
         volume_up_limit: int = VOLUME_UP_LIMIT,
         probe: Prober | None = None,
         ng_port: int | None = None,
+        ng_factory: NgFactory = NgApi,
     ) -> None:
         self.hub = hub
         self.protocol = protocol
@@ -258,6 +270,10 @@ class HubClient:
         self._wake = asyncio.Event()
         # The hub's own name from its last connection, kept for when the connection is gone.
         self._live_name: str | None = None
+        # Harmony-NG (ng_client.py): how to build its connection, and the status (401/403) it refused our token
+        # with. Once refused it is never asked again with that token: only a restart (with a new one) retries.
+        self._ng_factory = ng_factory
+        self._ng_refused: int | None = None
 
     # --- lifecycle -----------------------------------------------------------
     @property
@@ -341,12 +357,20 @@ class HubClient:
 
     @property
     def problem(self) -> str | None:
-        """Why this hub can't be used, when the reason is ours to know (not "unreachable"). The refusal."""
+        """Why this hub can't be used, when the reason is ours to know (not "unreachable"), and what fixes it.
+
+        Only a Harmony-NG hub has one: no token in config.json, or a token the hub refused.
+        """
         if self.backend != "harmony-ng":
             return None
-        return firmware.not_supported(
-            self.name, self.ng_version, last=self.firmware, configured=self.hub.backend == "harmony-ng"
-        )
+        if not self.hub.token:
+            return firmware.needs_token(
+                self.name, self.ng_version, last=self.firmware, configured=self.hub.backend == "harmony-ng"
+            )
+        refused = self._ng_refused
+        if refused is None and isinstance(self._api, NgApi):
+            refused = self._api.auth_failed  # refused while running: a reconnect or a re-read got a 401
+        return firmware.token_refused(self.name, refused) if refused is not None else None
 
     async def _probe_firmware(self) -> Firmware:
         """Ask the hub once (ASSUMPTION H-NG-HEALTH) and remember the answer."""
@@ -357,7 +381,7 @@ class HubClient:
             self.ng_version = fw.version
             if self.hub.backend == "auto" and not self._seen_ng:
                 self._seen_ng = True
-                log.warning("%s: %s", self.name, self.problem)
+                log.warning("%s runs Harmony-NG %s: using its own API on port %d", self.name, fw.version, self.ng_port)
         elif first and self.hub.backend == "auto":
             log.info("%s: Logitech protocol on 8088 (no Harmony-NG: %s)", self.name, fw.detail)
         return fw
@@ -371,22 +395,63 @@ class HubClient:
         return self.backend or "stock"
 
     async def _hold_harmony_ng(self) -> None:
-        """A Harmony-NG hub, until the native backend exists: never connected, asked now and then for its version.
+        """A Harmony-NG hub that can't be used (no token, or the token was refused): asked now and then for its version.
 
-        This is the seam the native backend replaces: it would connect to 8089 here, with the hub's token.
+        Never connected, on 8089 or 8088, until a restart: ``problem`` says why and what to do.
         """
         self.available = False
         self.tried.set()
-        if self.hub.backend == "harmony-ng":
-            log.warning("%s: %s", self.name, self.problem)
+        log.warning("%s: %s", self.name, self.problem)
         delay = self.probe_retry
         while True:
             await asyncio.sleep(delay)
             fw = await self._probe_firmware()
             delay = self.ng_recheck if fw.is_harmony_ng else min(delay * 2, 60.0)
 
+    async def _run_harmony_ng(self) -> None:
+        """Connect a Harmony-NG hub through its own API (ng_client.py), retrying with backoff while it's unreachable.
+
+        Without a token, or once the hub refuses it (401/403), it is held instead (``_hold_harmony_ng``) and never
+        retried in a loop: the same token would be refused again. After the first success NgApi reopens a dropped
+        WebSocket by itself and tells us through the callbacks, as aioharmony does.
+        """
+        if not self.hub.token:
+            await self._hold_harmony_ng()
+            return
+        callbacks = ClientCallbackType(
+            connect=self._on_connect,
+            disconnect=self._on_disconnect,
+            new_activity_starting=self._on_activity_starting,
+            new_activity=self._on_activity,
+            config_updated=self._on_config,
+        )
+        api = self._ng_factory(self.host, token=self.hub.token, port=self.ng_port, callbacks=callbacks)
+        delay = self.retry_delay
+        while True:
+            try:
+                if await api.connect():
+                    break
+                reason = "not reachable"
+            except NgAuthError as exc:
+                self._ng_refused = exc.status
+                await self._discard(api)
+                await self._hold_harmony_ng()
+                return
+            except (NgError, OSError, TimeoutError) as exc:
+                reason = str(exc) or type(exc).__name__
+            except Exception:
+                await self._discard(api)
+                raise
+            log.info("Harmony-NG hub %s unreachable (%s); retrying in %.0fs", self.name, reason, delay)
+            self.tried.set()
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60.0)
+        if api.fw_version:
+            self.ng_version = api.fw_version
+        self._connected(api)
+
     async def _switch_to_harmony_ng(self) -> None:
-        """An `auto` hub that was on 8088 now runs Harmony-NG: close the 8088 connection and hold it."""
+        """An `auto` hub that was on 8088 now runs Harmony-NG: close the 8088 connection and use its own API."""
         api, self._api = self._api, None
         self.available = False
         self._confirming = False
@@ -395,7 +460,7 @@ class HubClient:
             # aioharmony would otherwise keep reconnecting to 8088 on its own, and find the shim if it is on.
             with contextlib.suppress(Exception):
                 await api.close()
-        self._task = asyncio.create_task(self._hold_harmony_ng(), name="harmony-ng-hold")
+        self._task = asyncio.create_task(self._run_harmony_ng(), name="harmony-ng-connect")
 
     async def _watch_while_down(self) -> None:
         """After a drop: while aioharmony retries 8088 on its own, ask whether the hub now runs Harmony-NG.
@@ -416,7 +481,7 @@ class HubClient:
 
     async def _connect(self) -> None:
         if await self._detect() == "harmony-ng":
-            await self._hold_harmony_ng()
+            await self._run_harmony_ng()
             return
         callbacks = ClientCallbackType(
             connect=self._on_connect,
@@ -436,7 +501,7 @@ class HubClient:
             raise
         if not connected:  # the hub turned out to run Harmony-NG while we were retrying
             await self._discard(api)
-            await self._hold_harmony_ng()
+            await self._run_harmony_ng()
 
     async def _establish(self, api: Any) -> bool:
         """Connect over 8088, retrying with backoff. False: an `auto` hub was found running Harmony-NG instead."""
@@ -455,12 +520,22 @@ class HubClient:
                 return False
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60.0)
+        self._connected(api)
+        return True
 
+    def _catalog_of(self, api: Any) -> Catalog:
+        """The allow-list: from aioharmony's raw config, or the Catalog NgApi built from Harmony-NG's inventory."""
+        return api.catalog if isinstance(api, NgApi) else Catalog.from_config(api.config)
+
+    def _connected(self, api: Any) -> None:
+        """The first connection is up (either backend): take its state."""
         self._api = api
-        self.catalog = Catalog.from_config(api.config)
+        self.catalog = self._catalog_of(api)
         # Normally the baseline. If the connection task crashed and restarted after that, whatever the
         # hub is running now was found by re-reading, not seen happening.
         self._set_activity(api.current_activity[0], late=True)
+        if isinstance(api, NgApi):  # Harmony-NG says whether it is mid-transition; aioharmony's first read doesn't
+            self.starting_id = api.transition
         self.available = True
         self.last_connected_at = time.monotonic()
         self._live_name = api.name if isinstance(api.name, str) else None
@@ -472,7 +547,6 @@ class HubClient:
             len(self.catalog.activities),
             len(self.catalog.devices),
         )
-        return True
 
     async def _discard(self, api: Any) -> None:
         if self._api is api:
@@ -496,6 +570,8 @@ class HubClient:
             return False
         try:
             async with asyncio.timeout(timeout):
+                if isinstance(self._api, NgApi):  # one round trip on its WebSocket (docs/API.md 10.1)
+                    return await self._api.ping() and self.available
                 if (inner := getattr(self._api, "_harmony_client", None)) is not None:
                     with self._noticing_late():
                         await inner.refresh_info_from_hub()
@@ -517,7 +593,8 @@ class HubClient:
             self.reconnect_count += 1
             # The hub came back on 8088, but it may have come back as Harmony-NG with its shim on. Until
             # _resync has asked, commands wait (_require), so nothing is sent through a shim nobody chose.
-            self._confirming = self.hub.backend == "auto"
+            # (Not for a hub already on Harmony-NG's own API: that one is never asked again.)
+            self._confirming = self.hub.backend == "auto" and not self._seen_ng
         if reconnected and (self._resync_task is None or self._resync_task.done()):
             self._resync_task = asyncio.ensure_future(self._resync())
 
@@ -542,18 +619,22 @@ class HubClient:
                     return
             finally:
                 self._confirming = False
-        inner = getattr(self._api, "_harmony_client", None)
-        if inner is None:
+        api = self._api
+        if isinstance(api, NgApi):
+            refresh = api.refresh  # REST: nothing pushed while the socket was down is replayed (docs/API.md 10)
+        elif (inner := getattr(api, "_harmony_client", None)) is not None:
+            refresh = inner.refresh_info_from_hub
+        else:
             return
         try:
             with self._noticing_late():
-                await inner.refresh_info_from_hub()
+                await refresh()
         except Exception as exc:  # the next reconnect or notification will try again
             log.warning("%s: couldn't refresh state after reconnecting: %s", self.name, exc)
             return
-        self.catalog = Catalog.from_config(self._api.config)
-        self._set_activity(self._api.current_activity[0], late=True)
-        self.starting_id = None
+        self.catalog = self._catalog_of(api)
+        self._set_activity(api.current_activity[0], late=True)
+        self.starting_id = api.transition if isinstance(api, NgApi) else None
         self._drop_timer_if_off()
         log.info("%s: state refreshed after reconnect", self.name)
 
@@ -580,8 +661,9 @@ class HubClient:
         self.starting_id = None
         self._drop_timer_if_off()
 
-    def _on_config(self, config: dict[str, Any]) -> None:
-        self.catalog = Catalog.from_config(config)
+    def _on_config(self, config: dict[str, Any] | Catalog) -> None:
+        # aioharmony passes its raw config; NgApi the Catalog it already built from the new inventory.
+        self.catalog = config if isinstance(config, Catalog) else Catalog.from_config(config)
         log.info("%s: config changed; reloaded %d activities", self.name, len(self.catalog.activities))
 
     # --- history -------------------------------------------------------------
@@ -702,8 +784,12 @@ class HubClient:
         return await self._run_activity(api, POWER_OFF_ID, "power off")
 
     async def _run_activity(self, api: Any, activity_id: int, what: str) -> Outcome:
-        # The frame aioharmony sends for this (harmonyclient.start_activity).
-        sent = [f"runactivity activityId={activity_id} ({what})"]
+        # The frame sent for this: aioharmony's (harmonyclient.start_activity), or Harmony-NG's (API.md 10.4, 10.5).
+        if isinstance(api, NgApi):
+            frame = "stop_activity" if activity_id == POWER_OFF_ID else f"start_activity activity={activity_id}"
+            sent = [f"{frame} ({what})"]
+        else:
+            sent = [f"runactivity activityId={activity_id} ({what})"]
         if self.dry_run:
             log.info("[dry-run] %s: would send %s", self.name, sent[0])
             return Outcome(changed=False, dry_run=True, sent=sent)
@@ -770,7 +856,7 @@ class HubClient:
             raise
         device = self.catalog.device_name(command.device_id)
         held = f", held {hold_ms} ms" if hold_ms else ""
-        sent = [f"holdAction press+release {device}/{command.name}{held}"] * repeat
+        sent = [f"{self._press_frame(api)} {device}/{command.name}{held}"] * repeat
         if self.dry_run:
             log.info("[dry-run] %s: would send %s x%d", self.name, sent[0], repeat)
             return Outcome(changed=False, dry_run=True, sent=sent)
@@ -904,7 +990,8 @@ class HubClient:
             raise HarmonyError(f"A sequence is 1-{MAX_SEQUENCE} presses, not {len(commands)}.")
         # Charge before the dry-run check, like send(): a dry run shows the limit a real call would hit.
         self._limit(self.press_bucket, len(commands), what)
-        sent = [f"holdAction press+release {self.catalog.device_name(c.device_id)}/{c.name}" for c in commands]
+        frame = self._press_frame(api)
+        sent = [f"{frame} {self.catalog.device_name(c.device_id)}/{c.name}" for c in commands]
         if self.dry_run:
             log.info("[dry-run] %s: would send %s", self.name, ", ".join(sent))
             return Outcome(changed=False, dry_run=True, sent=sent)
@@ -923,8 +1010,15 @@ class HubClient:
             )
         return Outcome(changed=True, sent=sent)
 
+    @staticmethod
+    def _press_frame(api: Any) -> str:
+        """How a press goes out, for ``sent``: aioharmony's holdAction, or Harmony-NG's send_command (API.md 10.3)."""
+        return "send_command" if isinstance(api, NgApi) else "holdAction press+release"
+
     # --- reporting -----------------------------------------------------------
     def _name(self, activity_id: int | None) -> str:
+        if activity_id == UNKNOWN_TARGET:  # a Harmony-NG start begun elsewhere, before the hub named it
+            return "an activity"
         a = self.catalog.activity_by_id(activity_id)
         return a.name if a else str(activity_id)
 

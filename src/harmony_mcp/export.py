@@ -49,6 +49,13 @@ UNKNOWN_NOTE = (
     "unknown. Check them in the Harmony app or by watching the activity start; don't assume."
 )
 
+# A Harmony-NG hub (ng_client.py): its activities name their devices, nothing about their state or buttons.
+NG_NOTE = (
+    "This hub runs Harmony-NG, whose activities list their devices but record neither the power and input each "
+    "should be on nor which device gets which button, so those are unknown. Check them by watching the activity "
+    "start; don't assume."
+)
+
 
 # --- describe one activity (the tool's output schema) ------------------------------------
 class ExpectedDevice(TypedDict):
@@ -118,7 +125,13 @@ def describe_activity(hub: str, ref: str, catalog: Catalog, activity: Activity) 
         "expected_state": "hub" if known else "unknown",
         "devices": devices,
         "buttons": buttons,
-        "note": ("Power and input as the hub's config gives them." if known else UNKNOWN_NOTE)
+        "note": (
+            "Power and input as the hub's config gives them."
+            if known
+            else NG_NOTE
+            if catalog.origin == "harmony-ng"
+            else UNKNOWN_NOTE
+        )
         + " The hub gives command names, not IR codes.",
     }
 

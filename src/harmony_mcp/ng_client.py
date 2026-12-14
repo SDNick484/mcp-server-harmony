@@ -1,0 +1,629 @@
+"""Harmony-NG's own API: port 8089, HTTP and a WebSocket, with a personal access token.
+
+The native backend. A hub that firmware.py finds running Harmony-NG (or that config.json sets to
+``"backend": "harmony-ng"``) is driven through this instead of aioharmony and 8088, whose shim on a
+Harmony-NG hub has no authentication. Everything that decides *whether* to send something (the busy
+guard, rate limits, dry run, the sleep timer, history, the multi-hub rules) stays in ``HubClient``:
+``NgApi`` takes the place of aioharmony's ``HarmonyAPI`` behind it, and offers the same small surface
+HubClient uses of that, so there is one code path for every safety rule and only the wire differs:
+
+    connect() -> bool        close()               name, fw_version, current_activity (id, name)
+    start_activity(id) -> (ok, message), once the hub reports the transition over
+    send_commands([SendCommandDevice | pause, ...]) -> the presses the hub refused
+    callbacks (aioharmony's ClientCallbackType): connect, disconnect, new_activity_starting,
+    new_activity, config_updated
+
+plus what aioharmony keeps private or doesn't have: ``catalog`` (the allow-list, read from the hub's
+inventory: ``catalog_from_ng``), ``transition`` (the activity a running transition is heading for),
+``refresh()`` and ``ping()`` (re-read state; one round trip), and ``auth_failed``.
+
+The wire, from Harmony-NG's docs/API.md at tag v4.0.0 (none of it tried on a hub yet; each claim is a
+Harmony-NG assumption in assumptions.py):
+  - REST reads with ``Authorization: Bearer <token>``: /api/status (1.2), /api/inventory (3.1),
+    /api/activities (4.1), /api/activity (4.2). ASSUMPTION H-NG-AUTH, H-NG-INVENTORY
+  - one WebSocket, /ws, opened with the same header (11.4). Its first frame is a snapshot (10.14);
+    then the hub pushes activity_state (10.8), activity_progress (10.9) and config_changed (10.10).
+    ASSUMPTION H-NG-STATE, H-NG-PROGRESS, H-NG-CONFIG-PUSH
+  - actions on that WebSocket, each answered by an ack with our msgId: start_activity and
+    stop_activity (10.4, 10.5), send_command (10.3), get_state (10.2), ping (10.1).
+    ASSUMPTION H-NG-START, H-NG-SEND
+
+What it never does: follow a redirect (the token would go wherever it points), retry after a 401 or
+403 (the same token is refused again, and a loop would hammer the hub's failed-login limit), put the
+token anywhere but that header (not in a URL, a log line, an error or ``repr``), or send anything a
+caller didn't resolve through the Catalog first.
+
+Reconnects work like aioharmony's: after the first success a dropped WebSocket is reopened in the
+background with backoff, and the connect callback tells HubClient, which re-reads state (``refresh``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import aiohttp
+from aioharmony.const import ClientCallbackType, SendCommandDevice
+
+from .catalog import POWER_OFF_ID, Activity, Catalog, Command, Device
+from .firmware import NG_PORT, read_capped, url_host
+from .tasks import spawn_task, stop_task
+
+log = logging.getLogger(__name__)
+
+# The target of a start someone else began, until the hub says which activity it is (activity_progress).
+# Never a real id: Harmony-NG's are 1 and up, and -1 is PowerOff.
+UNKNOWN_TARGET = -2
+
+# devices.json must stay under configMaxBytes, 1,000,000 bytes (docs/API.md 1.2, 3.6); twice that is no answer.
+MAX_REST_BODY = 2_000_000
+# Our frames are tiny; the hub's can exceed 4 KB (the snapshot) but carry no inventory.
+MAX_WS_FRAME = 1_000_000
+
+
+class NgAuthError(Exception):
+    """The hub refused the token (401) or its rights (403). Never retried."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+
+class NgError(Exception):
+    """The hub couldn't be reached, or answered something this client can't use. Never carries the token."""
+
+
+class _Redirected(Exception):
+    """Raised from the session's redirect hook, so no request (the WebSocket's included) follows one."""
+
+
+@dataclass(frozen=True)
+class NgSendError:
+    """A press the hub refused: the fields HubClient reads from aioharmony's SendCommandResponse."""
+
+    command: SendCommandDevice
+    code: str
+    msg: str
+
+
+def _ng_id(raw: Any) -> int | None:
+    """A Harmony-NG id ("123456", "-1") as an int, or None.
+
+    ASSUMPTION H-NG-INVENTORY: ids are plain decimal strings. Only one that turns back into the same
+    string is taken, so the id sent to the hub is exactly the one it gave (never "007" sent as "7").
+    """
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    if not isinstance(raw, str):
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if str(value) == raw else None
+
+
+def _items(doc: Any, key: str) -> list[dict[str, Any]]:
+    items = doc.get(key) if isinstance(doc, dict) else None
+    return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+
+
+def catalog_from_ng(inventory: Any, activities: Any) -> Catalog:
+    """The allow-list from Harmony-NG's GET /api/inventory and GET /api/activities (docs/API.md 3.1, 4.1).
+
+    Names only: each command's keyCode and raw code are never read. A device's commands are one flat list
+    (Harmony-NG has no control groups), and an activity names its devices (``deviceIds``) but routes no
+    buttons and has no fixit, so its ``commands`` are empty and its ``expected`` unknown: the tools that
+    need those say so on a Harmony-NG hub instead of guessing. ASSUMPTION H-NG-INVENTORY
+    """
+    devices: list[Device] = []
+    for d in _items(inventory, "devices"):
+        did = _ng_id(d.get("id"))
+        if did is None:
+            log.debug("Skipping a Harmony-NG device without a usable id")
+            continue
+        names = [c["name"] for c in _items(d, "commands") if isinstance(c.get("name"), str) and c["name"]]
+        commands = tuple(Command(name=n, label=n, device_id=did, group="") for n in dict.fromkeys(names))
+        devices.append(
+            Device(
+                did,
+                str(d.get("name") or did),
+                str(d.get("manufacturer") or ""),
+                str(d.get("model") or ""),
+                commands,
+            )
+        )
+    acts: list[Activity] = []
+    for a in _items(activities, "activities"):
+        aid = _ng_id(a.get("id"))
+        if aid is None or aid == POWER_OFF_ID:
+            continue
+        raw_ids = a.get("deviceIds")
+        ids = tuple(i for r in (raw_ids if isinstance(raw_ids, list) else []) if (i := _ng_id(r)) is not None)
+        acts.append(Activity(aid, str(a.get("name") or aid), device_ids=tuple(dict.fromkeys(ids))))
+    return Catalog(tuple(acts), tuple(devices), origin="harmony-ng")
+
+
+@dataclass
+class _Waiter:
+    """One start or power off of ours, waiting for the hub to report its transition over."""
+
+    target: int
+    future: asyncio.Future[tuple[bool, str | None]]
+    acked: bool = False
+    queued: bool = False  # the hub queued it behind another transition (docs/API.md 4.3)
+    seen_transition: bool = False  # a transition ran since the ack, so a settle elsewhere is a real outcome
+
+    def settle(self, activity: int, name: str) -> None:
+        if self.future.done():
+            return
+        if activity == self.target:
+            self.future.set_result((True, None))
+        elif self.acked and not self.queued and self.seen_transition:
+            # Cancelled (docs/API.md 4.5: a cancelled start goes back to the activity before it), or replaced.
+            self.future.set_result((False, f"the hub ended on {name} instead"))
+
+    def fail(self, why: str) -> None:
+        if not self.future.done():
+            self.future.set_result((False, why))
+
+
+def _call(callback: Any, arg: Any) -> None:
+    if callable(callback):
+        callback(arg)
+
+
+class NgApi:
+    """One Harmony-NG hub's REST reads, WebSocket and pushed state. Built by HubClient (its ng_factory)."""
+
+    # First wait before reopening a dropped WebSocket; doubles up to 60 s. Class attributes so tests can shrink them.
+    reconnect_delay = 1.0
+    request_timeout = 10.0
+    # aiohttp pings the hub this often and drops a connection that doesn't answer, so an unplugged hub is noticed.
+    heartbeat = 30.0
+
+    def __init__(
+        self,
+        host: str,
+        *,
+        token: str,
+        port: int = NG_PORT,
+        callbacks: ClientCallbackType | None = None,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self._token = token
+        self.callbacks = callbacks
+        self.name: str | None = None
+        self.fw_version: str | None = None
+        self.catalog = Catalog(origin="harmony-ng")
+        # The status of the hub's refusal (401 or 403), once it refused. HubClient turns it into the problem.
+        self.auth_failed: int | None = None
+        # Why the last connect() returned False, for doctor (no address in it).
+        self.last_error: str | None = None
+        self.connected = False
+        self._activity = POWER_OFF_ID
+        # The activity a running transition is heading for (UNKNOWN_TARGET until the hub says, -1 for a power
+        # off); None while the hub is settled. HubClient's starting_id mirrors it.
+        self.transition: int | None = None
+        self._own: int | None = None  # the target of a start or power off of ours, while it runs
+        self._session: aiohttp.ClientSession | None = None
+        self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._reader: asyncio.Task[None] | None = None
+        self._reconnect: asyncio.Task[None] | None = None
+        self._reload: asyncio.Task[None] | None = None
+        self._closing = False
+        self._msg_id = 0
+        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._waiters: list[_Waiter] = []
+
+    def __repr__(self) -> str:  # never the token
+        return f"NgApi(name={self.name!r}, connected={self.connected})"
+
+    # --- what HubClient reads ---------------------------------------------------------
+    @property
+    def current_activity(self) -> tuple[int, str | None]:
+        return self._activity, self._activity_name(self._activity)
+
+    def _activity_name(self, activity_id: int) -> str:
+        if activity_id == POWER_OFF_ID:
+            return "PowerOff"
+        if activity_id == UNKNOWN_TARGET:
+            return "an activity"
+        a = self.catalog.activity_by_id(activity_id)
+        return a.name if a else str(activity_id)
+
+    # --- REST ---------------------------------------------------------------------------
+    def _url(self, path: str, scheme: str = "http") -> str:
+        return f"{scheme}://{url_host(self.host)}:{self.port}{path}"
+
+    def _ensure_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+
+            async def no_redirects(*_: Any) -> None:
+                raise _Redirected
+
+            trace = aiohttp.TraceConfig()
+            trace.on_request_redirect.append(no_redirects)
+            # The token goes in this header only (docs/API.md 11.3, 11.4): never in a URL, where a log could keep
+            # it. No proxy from the environment (trust_env is off): this is a LAN address. ASSUMPTION H-NG-AUTH
+            self._session = aiohttp.ClientSession(
+                headers={"Authorization": f"Bearer {self._token}", "Accept": "application/json"},
+                trace_configs=[trace],
+            )
+        return self._session
+
+    async def _get(self, path: str) -> Any:
+        """GET a JSON route. 401/403 raises NgAuthError (and is remembered); anything else wrong, NgError."""
+        session = self._ensure_session()
+        try:
+            async with (
+                asyncio.timeout(self.request_timeout),
+                session.get(self._url(path), allow_redirects=False) as resp,
+            ):
+                if resp.status in (401, 403):
+                    self.auth_failed = resp.status
+                    raise NgAuthError(resp.status)
+                if 300 <= resp.status < 400:
+                    raise NgError(f"{path} answered with a redirect (HTTP {resp.status}), which is never followed")
+                if resp.status != 200:
+                    raise NgError(f"{path} answered HTTP {resp.status}")
+                body = await read_capped(resp, MAX_REST_BODY)
+        except TimeoutError:
+            raise NgError(f"{path}: no answer within {self.request_timeout:g} s") from None
+        except (aiohttp.ClientError, OSError, _Redirected) as exc:
+            # Only the type: an exception's text can carry the URL, and so the address.
+            raise NgError(f"{path}: can't reach the hub ({type(exc).__name__})") from None
+        if body is None:
+            raise NgError(f"{path} answered more than {MAX_REST_BODY} bytes")
+        try:
+            return json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise NgError(f"{path} answered something that isn't JSON") from None
+
+    async def refresh(self) -> None:
+        """Read everything again over REST: the hub's name and version, its inventory, the current state.
+
+        HubClient calls it after a reconnect (``_resync``): nothing pushed while the socket was down is replayed
+        (docs/API.md 10, pushed events). It changes the state quietly, without callbacks; HubClient reads
+        ``current_activity`` and ``catalog`` afterwards and records what changed as noticed late.
+        """
+        status = await self._get("/api/status")
+        inventory = await self._get("/api/inventory")
+        activities = await self._get("/api/activities")
+        state = await self._get("/api/activity")
+        if isinstance(status, dict):
+            name, version = status.get("hub_name"), status.get("version")
+            self.name = name if isinstance(name, str) and name else self.name
+            self.fw_version = version if isinstance(version, str) and version else self.fw_version
+        self.catalog = catalog_from_ng(inventory, activities)
+        if isinstance(state, dict):
+            self._apply_state(state, notify=False)
+
+    async def _reload_catalog(self) -> None:
+        try:
+            inventory = await self._get("/api/inventory")
+            activities = await self._get("/api/activities")
+        except (NgError, NgAuthError) as exc:
+            log.warning("%s: couldn't reload the Harmony-NG inventory: %s", self.name or "hub", exc)
+            return
+        self.catalog = catalog_from_ng(inventory, activities)
+        _call(getattr(self.callbacks, "config_updated", None), self.catalog)
+
+    # --- the WebSocket --------------------------------------------------------------------
+    async def connect(self) -> bool:
+        """Read the hub over REST and open the WebSocket. False: unreachable (retry later); NgAuthError: refused."""
+        self._closing = False
+        try:
+            await self.refresh()
+            await self._open_ws()
+        except NgAuthError:
+            await self._shut()
+            raise
+        except NgError as exc:
+            self.last_error = str(exc)
+            log.info("%s: Harmony-NG not reachable: %s", self.name or "hub", exc)
+            await self._shut()
+            return False
+        self.last_error = None
+        _call(getattr(self.callbacks, "connect", None), self.host)
+        return True
+
+    async def _open_ws(self) -> None:
+        session = self._ensure_session()
+        try:
+            async with asyncio.timeout(self.request_timeout):
+                ws = await session.ws_connect(
+                    self._url("/ws", "ws"), heartbeat=self.heartbeat, max_msg_size=MAX_WS_FRAME
+                )
+                first = await ws.receive()
+        except aiohttp.WSServerHandshakeError as exc:
+            if exc.status in (401, 403):  # ASSUMPTION H-NG-AUTH: the upgrade is refused, never half-open
+                self.auth_failed = exc.status
+                raise NgAuthError(exc.status) from None
+            raise NgError(f"the WebSocket upgrade was answered HTTP {exc.status}") from None
+        except TimeoutError:
+            raise NgError(f"the WebSocket didn't open within {self.request_timeout:g} s") from None
+        except (aiohttp.ClientError, OSError, _Redirected) as exc:
+            raise NgError(f"can't open the WebSocket ({type(exc).__name__})") from None
+        self._ws = ws
+        self.connected = True
+        if first.type == aiohttp.WSMsgType.TEXT:
+            # The snapshot (docs/API.md 10.14), taken quietly: after a reconnect, a change in it happened while
+            # nobody listened, and HubClient's re-read (refresh) records it as noticed late, not as a push.
+            self._dispatch(first.data, quiet=True)
+        self._reader = asyncio.create_task(self._read(ws), name="harmony-ng-read")
+
+    async def _read(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        try:
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    self._dispatch(msg.data)
+        finally:
+            if self._ws is ws:
+                self._lost(ws.close_code)
+
+    def _lost(self, code: int | None) -> None:
+        self._ws = None
+        self.connected = False
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(NgError("the connection to the hub was lost"))
+        for w in self._waiters:
+            w.fail("the connection to the hub was lost before it finished; check get_status")
+        log.info("%s: Harmony-NG WebSocket closed (code %s)", self.name or "hub", code)
+        _call(getattr(self.callbacks, "disconnect", None), self.host)
+        if not self._closing and (self._reconnect is None or self._reconnect.done()):
+            self._reconnect = spawn_task(self._reconnect_forever(), name="harmony-ng-reconnect")
+
+    async def _reconnect_forever(self) -> None:
+        delay = self.reconnect_delay
+        while not self._closing:
+            await asyncio.sleep(delay)
+            try:
+                await self._open_ws()
+            except NgAuthError as exc:
+                # Revoked, or its account gone (the hub closes the socket then, docs/API.md 11.4 after v4.0.0).
+                log.warning("%s: Harmony-NG refused the token (HTTP %d); not retrying", self.name or "hub", exc.status)
+                return
+            except NgError as exc:
+                log.info("%s: Harmony-NG still unreachable (%s); retrying in %.0fs", self.name or "hub", exc, delay)
+                delay = min(delay * 2, 60.0)
+                continue
+            _call(getattr(self.callbacks, "connect", None), self.host)
+            return
+
+    def _dispatch(self, data: str, *, quiet: bool = False) -> None:
+        try:
+            doc = json.loads(data)
+        except ValueError:
+            log.debug("%s: ignoring a frame that isn't JSON", self.name or "hub")
+            return
+        if not isinstance(doc, dict):
+            return
+        kind = doc.get("type")
+        if kind == "activity_state":
+            self._apply_state(doc, notify=True)
+        elif kind == "snapshot":
+            hub = doc.get("hub")
+            if isinstance(hub, dict) and isinstance(hub.get("hub_name"), str) and hub["hub_name"]:
+                self.name = hub["hub_name"]
+            if isinstance(doc.get("activity_state"), dict):
+                self._apply_state(doc["activity_state"], notify=not quiet)
+        elif kind == "activity_progress":
+            self._on_progress(doc)
+        elif kind == "config_changed":
+            # ASSUMPTION H-NG-CONFIG-PUSH: an edit in the web UI or app names the file it wrote.
+            files = doc.get("files")
+            wanted = isinstance(files, list) and bool({"devices", "activities"} & set(files))
+            if wanted and (self._reload is None or self._reload.done()):
+                self._reload = spawn_task(self._reload_catalog(), name="harmony-ng-reload")
+        msg_id = doc.get("msgId")
+        if isinstance(msg_id, int) and (fut := self._pending.get(msg_id)) is not None and not fut.done():
+            fut.set_result(doc)
+
+    def _apply_state(self, doc: dict[str, Any], *, notify: bool) -> None:
+        """An activity_state (pushed, a get_state reply, the snapshot's, or GET /api/activity).
+
+        ASSUMPTION H-NG-STATE: state 0 idle, 1 starting, 2 running, 3 stopping; while starting, ``activity`` is
+        still the previous one, so a start's target comes from our own request or the progress frames.
+        """
+        state = doc.get("state")
+        activity = _ng_id(doc.get("activity"))
+        if state not in (0, 1, 2, 3) or activity is None:
+            log.debug("%s: ignoring an activity state it can't read", self.name or "hub")
+            return
+        callbacks = self.callbacks if notify else None
+        if state in (1, 3):
+            if state == 3:
+                target = POWER_OFF_ID
+            elif self._own is not None and self._own != POWER_OFF_ID:
+                target = self._own  # our own start: we know where it is heading
+            elif self.transition is not None and self.transition != POWER_OFF_ID:
+                target = self.transition  # already named (a progress frame, or an earlier push of this start)
+            else:
+                target = UNKNOWN_TARGET  # someone else's start, not named yet
+            for w in self._waiters:
+                if w.acked:
+                    w.seen_transition = True
+            if self.transition != target:
+                self.transition = target
+                _call(getattr(callbacks, "new_activity_starting", None), (target, self._activity_name(target)))
+            return
+        now = POWER_OFF_ID if state == 0 else activity
+        changed = now != self._activity or self.transition is not None
+        self._activity = now
+        self.transition = None
+        name = self._activity_name(now)
+        if changed:
+            _call(getattr(callbacks, "new_activity", None), (now, name))
+        for w in list(self._waiters):
+            w.settle(now, name)
+
+    def _on_progress(self, doc: dict[str, Any]) -> None:
+        # ASSUMPTION H-NG-PROGRESS: a start's progress frames name its target (activityId), which activity_state
+        # doesn't while it starts. Only used to name a start someone else began.
+        if self.transition != UNKNOWN_TARGET or doc.get("stateCode") != 1:
+            return
+        target = _ng_id(doc.get("activityId", doc.get("activity")))
+        if target is None or target in (POWER_OFF_ID, self._activity):
+            return
+        self.transition = target
+        _call(getattr(self.callbacks, "new_activity_starting", None), (target, self._activity_name(target)))
+
+    async def _request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Send one action and wait for the frame that carries its msgId (an ack, a pong, a state)."""
+        ws = self._ws
+        if ws is None or ws.closed:
+            raise NgError("not connected to the hub")
+        self._msg_id += 1
+        msg_id = self._msg_id
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending[msg_id] = fut
+        try:
+            await ws.send_json({**payload, "msgId": msg_id})
+            async with asyncio.timeout(self.request_timeout):
+                return await fut
+        except TimeoutError:
+            raise NgError(f"no answer to {payload.get('action')} within {self.request_timeout:g} s") from None
+        except (aiohttp.ClientError, ConnectionError, RuntimeError) as exc:
+            raise NgError(f"couldn't send {payload.get('action')} ({type(exc).__name__})") from None
+        finally:
+            self._pending.pop(msg_id, None)
+
+    async def ping(self) -> bool:
+        """One round trip on the WebSocket (docs/API.md 10.1): True when the hub answered."""
+        try:
+            return (await self._request({"action": "ping"})).get("type") == "pong"
+        except NgError:
+            return False
+
+    # --- actions ----------------------------------------------------------------------------
+    async def start_activity(self, activity_id: int) -> tuple[bool, str | None]:
+        """Start an activity (or, for -1, power off) and return once the hub reports the transition over.
+
+        Like aioharmony's: (ok, message), resolved when the sequence is done, so HubClient's timeout and
+        bookkeeping work unchanged. ASSUMPTION H-NG-START: the ack's ``state`` is ``starting``/``stopping`` once
+        the transition has begun, or ``queued`` behind another one; its end is an activity_state of 2 (running)
+        or 0 (idle).
+        """
+        off = activity_id == POWER_OFF_ID
+        payload: dict[str, Any] = {"action": "stop_activity"} if off else {"action": "start_activity"}
+        if not off:
+            payload["activity"] = str(activity_id)
+        waiter = _Waiter(activity_id, asyncio.get_running_loop().create_future())
+        self._waiters.append(waiter)
+        self._own = activity_id
+        try:
+            try:
+                ack = await self._request(payload)
+            except NgError as exc:
+                return False, str(exc)
+            if ack.get("ok") is not True:
+                return False, _ack_error(ack)
+            waiter.acked = True
+            if ack.get("state") == "queued":
+                waiter.queued = True
+            else:
+                waiter.seen_transition = self.transition is not None
+                # A transition with nothing to send (power off while off) may be over before anything is pushed:
+                # ask once, and the answer settles it the same way a push would.
+                with contextlib.suppress(NgError):
+                    await self._request({"action": "get_state"})
+            return await waiter.future
+        finally:
+            self._waiters.remove(waiter)
+            if self._own == activity_id:
+                self._own = None
+
+    async def send_commands(self, commands: Sequence[Any]) -> list[NgSendError]:
+        """Send presses given the way aioharmony takes them; return the one the hub refused, if any.
+
+        ASSUMPTION H-NG-SEND: presses of one device with one hold and one gap go out as a single send_command
+        (``num_repeats`` for one command, a list of names for several, ``delay_secs`` between them, ``hold_secs``
+        each), acknowledged when the hub has taken the job. Anything else goes out one press at a time. The
+        first refusal stops what is left: the rest of a channel number must not follow a digit that failed.
+        """
+        errors: list[NgSendError] = []
+        for gap, payload, first in _frames(commands):
+            if gap > 0:
+                await asyncio.sleep(gap)
+            try:
+                ack = await self._request(payload)
+            except NgError as exc:
+                errors.append(NgSendError(first, "connection", str(exc)))
+                break
+            if ack.get("ok") is not True:
+                errors.append(NgSendError(first, str(ack.get("code", "?")), str(ack.get("error") or "no reason given")))
+                break
+        return errors
+
+    # --- shutdown ---------------------------------------------------------------------------
+    async def _shut(self) -> None:
+        ws, self._ws = self._ws, None
+        self.connected = False
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                await ws.close()
+        await stop_task(self._reader, 2.0, "the Harmony-NG reader")
+        self._reader = None
+        if self._session is not None:
+            with contextlib.suppress(Exception):
+                await self._session.close()
+            self._session = None
+
+    async def close(self) -> None:
+        self._closing = True
+        await stop_task(self._reconnect, 2.0, "the Harmony-NG reconnect")
+        await stop_task(self._reload, 2.0, "the Harmony-NG inventory reload")
+        for w in self._waiters:
+            w.fail("the connection was closed")
+        await self._shut()
+
+
+def _ack_error(ack: dict[str, Any]) -> str:
+    return f"{ack.get('error') or 'no reason given'} (code {ack.get('code', '?')})"
+
+
+def _frames(commands: Sequence[Any]) -> list[tuple[float, dict[str, Any], SendCommandDevice]]:
+    """aioharmony's list (presses, bare numbers as pauses) as send_command frames: (pause, frame, first press)."""
+    presses: list[tuple[float, SendCommandDevice]] = []
+    gap = 0.0
+    for c in commands:
+        if isinstance(c, SendCommandDevice):
+            presses.append((gap, c))
+            gap = 0.0
+        elif isinstance(c, (int, float)):
+            gap += float(c)
+    if not presses:
+        return []
+    devices = {p.device for _, p in presses}
+    holds = {p.delay for _, p in presses}
+    gaps = {g for g, _ in presses[1:]}
+    if len(devices) == 1 and len(holds) == 1 and len(gaps) <= 1:
+        first = presses[0][1]
+        names = [p.command for _, p in presses]
+        frame: dict[str, Any] = {"action": "send_command", "deviceId": str(first.device)}
+        if len(set(names)) == 1:
+            frame["command"] = names[0]
+            if len(names) > 1:
+                frame["num_repeats"] = len(names)
+        else:
+            frame["command"] = names
+        if len(names) > 1:
+            frame["delay_secs"] = next(iter(gaps))
+        if first.delay:
+            frame["hold_secs"] = first.delay
+        return [(presses[0][0], frame, first)]
+    out: list[tuple[float, dict[str, Any], SendCommandDevice]] = []
+    for g, p in presses:
+        frame = {"action": "send_command", "deviceId": str(p.device), "command": p.command}
+        if p.delay:
+            frame["hold_secs"] = p.delay
+        out.append((g, frame, p))
+    return out

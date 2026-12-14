@@ -14,6 +14,7 @@ from harmony_mcp import firmware
 from harmony_mcp.client import HubClient
 from harmony_mcp.config import Settings, load_settings
 from harmony_mcp.hubs import HubRegistry
+from harmony_mcp.ng_client import NgApi
 from harmony_mcp.sim.fake_hub import load_fixture
 
 LIVING = "192.0.2.20"
@@ -149,6 +150,10 @@ def fast(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(HubClient, "repeat_gap", 0.0)
     monkeypatch.setattr(HubClient, "retry_delay", 0.0)
     monkeypatch.setattr(HubRegistry, "startup_grace", 0.5)
+    # Harmony-NG (ng_client.py): a hub that doesn't answer (a documentation address) fails fast, and a dropped
+    # WebSocket is reopened at once.
+    monkeypatch.setattr(NgApi, "request_timeout", 1.0)
+    monkeypatch.setattr(NgApi, "reconnect_delay", 0.05)
 
 
 @pytest.fixture
