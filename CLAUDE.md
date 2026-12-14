@@ -12,16 +12,32 @@ explain the reasoning behind non-obvious changes instead of only making them.
 ## Layout
 
 - `src/harmony_mcp/config.py`: settings: the hub list (`config.json` `hubs`, or `HARMONY_HOSTS`),
-  names, `protocol`, `port` (simulator only), dry-run; validated into `Settings.problems`
+  names, `protocol`, `port` and `ng_port` (simulator only), dry-run; per hub `backend` (`auto`|`stock`|`harmony-ng`)
+  and `token` (Harmony-NG's personal access token: only from `config.json`, never argv or env; `repr=False`; its value
+  and the `pat_`/`hht_` shape registered with logsafe's custom patterns, which needs no change to the synced file;
+  a problem never echoes it; a readable-by-others `config.json` with a token is a problem); validated into
+  `Settings.problems`. `save_hub` keeps every key of a hub's entry but `name` as written, and writes 0600
 - `src/harmony_mcp/catalog.py`: the hub's config parsed into `Activity`/`Device`/`Command`;
   this is the allow-list. Pure data, no I/O
+- `src/harmony_mcp/firmware.py`: stock or Harmony-NG. `probe` (one `GET :8089/health`, 2 s, no redirects, body capped
+  at 4 KB; only `service == "hub_daemon"` is Harmony-NG, everything else stock, ASSUMPTION H-NG-HEALTH), `Firmware`
+  (kind, version, detail without an address), and `not_supported`, the one refusal sentence for a Harmony-NG hub. Callers
+  use `firmware.probe` at call time so conftest's autouse stub (every hub stock) reaches them; `test_firmware` keeps
+  the real one. Melodious has nothing on the hub's 8089. The native backend (8089 with the token) replaces the
+  refusal: `HubClient._hold_harmony_ng` is where it would connect
 - `src/harmony_mcp/client.py`: `HubClient`, one hub's long-lived connection plus pushed-state cache;
   re-reads state after a reconnect; `_connect_forever` restarts a crashed connection cycle with backoff;
   `ping()` is an active round trip (a full `refresh_info_from_hub`, so not for every request);
   `last_connected_at`/`reconnect_count` are diagnostics, not in `Status`; rate limits per hub; `stop()`
-  ends its tasks (the sleep timer's too) with `stop_task`. `Status` was kept stable on purpose; the one
-  addition is `sleep_timer`/`last_sleep_timer`, because only `get_status` can tell the model a timer fired.
-  Add to it only for a reason as strong.
+  ends its tasks (the sleep timer's too) with `stop_task`. `Status` was kept stable on purpose; the
+  additions are `sleep_timer`/`last_sleep_timer`, because only `get_status` can tell the model a timer fired, and
+  `backend`/`problem` (with `firmware` the Harmony-NG version for such a hub), because only status can tell the model
+  why a hub behaves differently (unreachable on purpose, and what the user can do). Add to it only for a reason as
+  strong. Backend: `_detect` probes an `auto` hub at startup, before each `_establish` retry, after a drop
+  (`_watch_while_down`, backoff from `probe_retry`) and on a reconnect (`_confirming` makes `_require` refuse until
+  `_resync` has asked); Harmony-NG closes the aioharmony API (`_switch_to_harmony_ng`, its own reconnects would find
+  the shim) and runs `_hold_harmony_ng`. `_seen_ng` is sticky: never back to 8088 without a restart. `stock` never
+  probes; `harmony-ng` probes only for the version. Never fall back to 8088 silently
 - `src/harmony_mcp/hubs.py`: `HubRegistry`, all the hubs, the rule for which one a call means,
   hub-qualified refs (`Den/Watch TV`), the first-call startup grace, bounded shutdown,
   `healthy_count`/`status_summary` (from `available`; they send nothing)
@@ -71,11 +87,14 @@ explain the reasoning behind non-obvious changes instead of only making them.
   `python scripts/sync_shared.py --update` here and commit the files together with `shared.lock`.
   `python scripts/sync_shared.py --check` (CI's `shared-drift` job) fails on any difference from the
   locked commit; a weekly scheduled run also fails once mcp-server-shared `main` has moved past it.
+- `doctor.py` prints each hub's backend and stops at a failed `firmware` check for a Harmony-NG hub (no tcp step: 8088 is
+  not touched); `check` and `export` leave such a hub alone (`cli.harmony_ng_refusal`), and `check` doesn't save it
 - `src/harmony_mcp/discovery.py` (SSDP), `doctor.py`, `cli.py`: `serve` (default), `check`,
   `call`, `discover`, `doctor`, `simulate`, `export`; `cli.check_health` is `serve --http`'s `/healthz` (any hub
   `available`; a bare bool, since `/healthz` is answered before the Access check)
 - `src/harmony_mcp/sim/fake_hub.py` + `fixtures/`: a wire-level fake hub (aiohttp) that the real
-  aioharmony talks to; used by tests *and* `simulate`
+  aioharmony talks to; used by tests *and* `simulate`. `sim/fake_ng.py`: Harmony-NG's `/health` only (`simulate --ng`,
+  Office on 127.0.0.3)
 - `deploy/alpine/`: OpenRC service, install script and the container smoke test CI runs; same
   layout as mcp-server-webos's, so both can share an LXC
 - `deploy/app.toml`, `deploy/release/`: continuous deployment through ha-deploy's release mode (its
@@ -93,7 +112,8 @@ explain the reasoning behind non-obvious changes instead of only making them.
   round trip, cap, off switch), `test_cli`, `test_stdio`, `test_remote`,
   `test_logsafe`, `test_tasks`, `test_export`,
   `test_sleep_timer`, `test_fix_device` (every refusal checks nothing was pressed), `test_feedback_tool` (the switch, the
-  tool's contract, scrubbing, a failed write). Async tests use anyio's plugin.
+  tool's contract, scrubbing, a failed write), `test_firmware` (the probe on real sockets, Melodious's answers, backend
+  and token, conversion while running, mixed hubs, the token never shown). Async tests use anyio's plugin.
 
 ## Rules for changes
 

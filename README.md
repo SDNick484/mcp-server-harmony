@@ -56,6 +56,31 @@ take an optional `hub`, and the model only needs it when a name is ambiguous:
 The server never guesses between hubs: each one is a different TV, and a guess turns off the
 wrong room.
 
+## Harmony-NG hubs
+
+[Harmony-NG](https://github.com/iranl/harmony-ng) is open firmware for the same hub. Its own API is on
+port 8089 with token authentication; it can also speak Logitech's protocol on 8088, through a shim that
+is **off by default and never authenticated** (with it on, anyone on your network can start activities
+and send any command, whatever Harmony-NG's own login says). This server doesn't use Harmony-NG's own
+API yet, and it won't use the shim unless you tell it to.
+
+So before it connects to a hub, the server asks it `GET http://<hub>:8089/health`. Only Harmony-NG's
+answer (`"service": "hub_daemon"`) counts; stock firmware and [Melodious](https://github.com/schlambos/harmony-hub-control),
+which keeps Logitech's protocol, have nothing on 8089 and are used as before. A Harmony-NG hub:
+
+- is **never connected over 8088**. It shows in `harmony_get_status` with `reachable: false`,
+  `backend: "harmony-ng"`, its version as `firmware`, and a `problem` that says why and what you can do.
+  Every action on it is refused with that sentence. Your other hubs work as usual.
+- is noticed **while the server runs**: a hub is asked again after its connection drops, before each
+  retry, and before a reconnect is trusted (its commands wait the moment that takes). Converting a hub
+  to Harmony-NG needs no restart. Once a hub has answered as Harmony-NG it stays that way until the
+  server restarts, so a hub that reboots or times out can't slip back onto its shim.
+
+To drive a Harmony-NG hub through its shim anyway, turn the shim on in Harmony-NG's settings and set
+`"backend": "stock"` for that hub in `config.json`: that is your choice of an unauthenticated port, and
+the server then never asks the hub about its firmware. Put the hub's personal access token in
+`"token"` now if you like; it is for Harmony-NG's own API, which this server doesn't use yet.
+
 ### Sleep timer
 
 "Turn the bedroom TV off in 45 minutes" is `harmony_set_sleep_timer(minutes=45)`. A model only acts when
@@ -108,7 +133,11 @@ will use), and adds the hub to `~/.config/mcp-server-harmony/config.json` with i
 `check` rechecks every configured hub. SSDP is multicast, so it doesn't cross VLANs or guest
 networks; `--host` always works.
 
-`doctor` checks TCP, provisioning, the websocket and the catalog for each hub, and warns about
+Before any of that, both ask the hub whether it runs [Harmony-NG](#harmony-ng-hubs), and leave one that
+does alone (`check` doesn't save it).
+
+`doctor` shows each hub's backend (stock or Harmony-NG, and why), then checks TCP, provisioning, the
+websocket and the catalog for each stock hub, and warns about
 activity names that more than one hub has. `doctor --dump DIR` saves a redacted copy of each
 hub's config for `tests/fixtures/recorded/`.
 
@@ -281,6 +310,22 @@ the image and checks that it runs as non-root and that `serve --http` answers `/
 }
 ```
 
+Per hub, also:
+
+| Key       | Default | What it does |
+| --------- | ------- | ------------ |
+| `backend` | `auto`  | `auto`: ask the hub whether it runs Harmony-NG (see [Harmony-NG hubs](#harmony-ng-hubs)) and leave it alone if so. `stock`: use Logitech's protocol on 8088 and never ask; on a Harmony-NG hub that is its **unauthenticated** shim, by your choice. `harmony-ng`: never use 8088 |
+| `token`   | *(none)* | A Harmony-NG personal access token (`pat_...`), for its own API. Only here: never on the command line or in the environment. Redacted in logs and shown nowhere |
+
+```json
+{ "host": "192.0.2.62", "name": "Office", "backend": "harmony-ng", "token": "pat_..." }
+```
+
+A `config.json` holding a token should be readable by you only (`chmod 600`; the Alpine service's
+state directory already is). The server reports one that isn't, and `check` writes the file
+owner-only. A top-level `"ng_port"` moves the Harmony-NG probe off 8089; like `"port"`, only the
+simulator needs it.
+
 `name` is optional: without it, the hub's own name is used once it connects. Write your own to
 call a hub something else; `check` fills in missing names but never replaces one. A hub also
 answers to its address. Optionally add `"protocol": "WEBSOCKETS"` (or `"XMPP"`) to skip the
@@ -303,7 +348,7 @@ like any other config problem. `check` keeps the map when it rewrites the file, 
 
 | Tool                      | What it does                                                                                     |
 | ------------------------- | ------------------------------------------------------------------------------------------------ |
-| `harmony_get_status`      | Start here: every hub's name, reachable, firmware, on/off, running activity, and any `transition` |
+| `harmony_get_status`      | Start here: every hub's name, reachable, backend (`stock` or `harmony-ng`), any `problem`, firmware, on/off, running activity, and any `transition` |
 | `harmony_list_activities` | Activities on each hub, with `ref`, marking the running ones                                    |
 | `harmony_list_devices`    | Devices on each hub, with `ref`, manufacturer, model and command count                          |
 | `harmony_list_commands`   | Commands for an activity or device (default: the running activity), and which device gets each  |
@@ -523,8 +568,12 @@ learns the flaw exists; this tool lets it say so. It is the pilot of a module sh
   connection task itself crashes, it's logged and restarted (also with backoff) instead of leaving the
   hub offline until the server restarts.
   An offline hub doesn't block the others, and shutdown is bounded per hub.
+- **No unauthenticated port by surprise.** A hub running Harmony-NG is not connected over 8088 (its
+  Logitech shim has no authentication) unless `config.json` says `"backend": "stock"` for it, and a
+  hub that once answered as Harmony-NG isn't sent back there by a later failed probe.
 - **Logs are redacted**: IP addresses and MACs (unless `--no-redact`), and always secrets (JWTs,
-  bearer tokens, keys, URL passwords). They go to stderr; stdout is the MCP transport.
+  bearer tokens, keys, URL passwords, and Harmony-NG tokens: the configured one and anything shaped
+  like one). They go to stderr; stdout is the MCP transport.
 - Every tool carries a title and MCP annotations. Nothing is marked destructive (activities and
   button presses change what's on, not data). `harmony_send_command` is non-idempotent,
   since VolumeUp twice is +2.
@@ -535,6 +584,7 @@ learns the flaw exists; this tool lets it say so. It is the pilot of a module sh
 | --------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | `No Harmony hub configured.`                              | Run `check --host <ip>` once per hub, or set `HARMONY_HOSTS` (in the client's config)         |
 | `Can't reach the Harmony hub 'Den' at ...`                | Offline, its IP changed, or TCP 8088 is blocked (a VLAN in between). Other hubs keep working |
+| `Office runs Harmony-NG <version>. ...`                    | The hub runs [Harmony-NG](#harmony-ng-hubs), which this server can't use yet. Turn on its Logitech shim and set `"backend": "stock"`, or wait for the native backend |
 | `... exists on Living Room, Den; pass hub to choose.`     | The name is on more than one hub: the model should ask which TV, or use a ref                |
 | `Den is busy starting ...`                                | An activity is mid-sequence. Wait until `harmony_get_status` shows `transition: null`; if it never clears, `harmony_power_off(force=true)` (the hub may still refuse a power off mid-start, "Activity in progress") |
 | `Rate limit: refusing to ...`                             | Many presses in a short time. Wait and retry if it was deliberate                            |
@@ -558,6 +608,8 @@ HARMONY_CONFIG_DIR=/tmp/hcfg mcp-server-harmony doctor
 ```
 
 (On macOS, add the second loopback address first: `sudo ifconfig lo0 alias 127.0.0.2`.)
+`simulate --ng` adds a Harmony-NG hub, Office, on 127.0.0.3 (its `/health` only), which the server
+shows and never connects to; on macOS alias 127.0.0.3 too.
 
 What the tests cover:
 
@@ -577,6 +629,7 @@ What the tests cover:
 | `test_channels.py`    | Tuning: channel numbers, favorites, the digit sequence, and the `-`/`.` lookup fix                |
 | `test_fix_device.py`  | `harmony_fix_device`: each problem, every refusal, input matching (also on the recorded configs), dry run, the `fix_activity` prompt |
 | `test_feedback_tool.py` | `harmony_send_feedback`: off by default, the switch, scrubbing, repeats, a failed write          |
+| `test_firmware.py`    | The Harmony-NG probe against every answer (Melodious's included), `backend` and `token`, a hub converted while running, mixed hubs, `doctor`/`check`/`export`, the token never shown |
 
 ## Verification status
 
@@ -608,6 +661,7 @@ simulator only:
 | `H-OFF-PUSH`       | low        | hardware-verified |
 | `H-COMMAND-NAMES`  | medium     | simulator-only |
 | `H-PRESS-UNTRACKED` | low       | simulator-only |
+| `H-NG-HEALTH`      | medium     | simulator-only |
 
 "High" means aioharmony itself depends on it, and Home Assistant's Harmony integration runs on
 aioharmony. `test_assumptions.py` fails if this table and `assumptions.py` disagree.

@@ -12,11 +12,14 @@ discover   look for hubs with SSDP (discovery.py); `check --discover` adds them.
 doctor     check each hub layer by layer and say what failed (doctor.py);
            --dump writes redacted fixtures from your real hubs.
 simulate   run wire-level fake hubs (sim/fake_hub.py) on 127.0.0.1 and
-           127.0.0.2, so everything above works without hardware.
+           127.0.0.2, so everything above works without hardware; --ng adds a
+           Harmony-NG hub (sim/fake_ng.py, /health only) on 127.0.0.3.
 export     write each hub's setup to files you keep (export.py): its raw
            config as JSON and a worksheet for rebuilding it on another remote.
 
-There is no pairing step: a Harmony hub answers anyone on the LAN.
+There is no pairing step: a Harmony hub answers anyone on the LAN. `check` and
+`export` first ask each hub whether it runs Harmony-NG (firmware.py), and leave
+one that does alone, as the server does: its 8088 is a shim nobody chose.
 """
 
 from __future__ import annotations
@@ -33,9 +36,10 @@ from pathlib import Path
 from aioharmony.exceptions import HarmonyException
 from aioharmony.harmonyapi import HarmonyAPI
 
-from . import __version__, remote
+from . import __version__, firmware, remote
 from .catalog import Catalog
-from .config import Protocol, config_dir, load_settings, save_hub
+from .config import HubSettings, Settings, config_dir, load_settings, save_hub
+from .firmware import NG_PORT
 from .logsafe import setup_logging
 
 
@@ -47,8 +51,22 @@ def _setup_logging(args: argparse.Namespace, default: int = logging.INFO) -> Non
 
 
 # --- check ------------------------------------------------------------------------------
-async def _check_one(host: str, protocol: Protocol | None) -> bool:
-    api = HarmonyAPI(ip_address=host, protocol=protocol)
+async def harmony_ng_refusal(hub: HubSettings, settings: Settings) -> str | None:
+    """Why a CLI command leaves this hub alone (it runs, or is set to, Harmony-NG), or None to go on over 8088."""
+    if hub.backend == "stock":
+        return None
+    fw = await firmware.probe(hub.host, port=settings.ng_port or NG_PORT)
+    if not fw.is_harmony_ng and hub.backend == "auto":
+        return None
+    return firmware.not_supported(hub.name or hub.host, fw.version, last=fw, configured=hub.backend == "harmony-ng")
+
+
+async def _check_one(hub: HubSettings, settings: Settings) -> bool:
+    host = hub.host
+    if (why := await harmony_ng_refusal(hub, settings)) is not None:
+        print(why, file=sys.stderr)
+        return False
+    api = HarmonyAPI(ip_address=host, protocol=settings.protocol)
     try:
         if not await api.connect():
             print(f"Couldn't connect to a Harmony hub at {host} (TCP 8088). Try `doctor`.", file=sys.stderr)
@@ -61,7 +79,7 @@ async def _check_one(host: str, protocol: Protocol | None) -> bool:
         name = api.name if api.name and api.name != host else None
         catalog = Catalog.from_config(api.config)
         current = catalog.activity_by_id(api.current_activity[0])
-        print(f"{name or host} (firmware {api.fw_version}, {api.protocol}) at {host}")
+        print(f"{name or host} (firmware {api.fw_version}, {api.protocol}, backend stock) at {host}")
         print(f"  Running: {current.name if current else 'nothing (off)'}")
         print("  Activities:")
         for a in catalog.activities:
@@ -96,7 +114,8 @@ async def _cmd_check(host: str | None, discover_first: bool = False) -> int:
         import aioharmony.hubconnector_websocket as ws_connector
 
         ws_connector.DEFAULT_HUB_PORT = settings.port
-    results = [await _check_one(h, settings.protocol) for h in hosts]
+    known = {h.host: h for h in settings.hubs}
+    results = [await _check_one(known.get(h, HubSettings(h)), settings) for h in hosts]
     return 0 if all(results) else 1
 
 
@@ -124,12 +143,12 @@ async def _cmd_discover(timeout: float, st: str, raw: bool) -> int:
 async def _cmd_doctor(args: argparse.Namespace) -> int:
     from dataclasses import replace
 
-    from .config import HubSettings
     from .doctor import render, run_doctor, to_json
 
     settings = load_settings()
     if args.host:
-        settings = replace(settings, hubs=(HubSettings(args.host),))
+        known = {h.host: h for h in settings.hubs}
+        settings = replace(settings, hubs=(known.get(args.host, HubSettings(args.host)),))
     report = await run_doctor(settings, timeout=args.timeout, dump_dir=Path(args.dump) if args.dump else None)
     print(to_json(report) if args.json else render(report))
     return 0 if report.ok else 1
@@ -137,13 +156,13 @@ async def _cmd_doctor(args: argparse.Namespace) -> int:
 
 # --- export -------------------------------------------------------------------------------
 async def _cmd_export(args: argparse.Namespace) -> int:
-    from .config import HubSettings
     from .export import export_hub
 
     settings = load_settings()
     for p in settings.problems:
         print(f"Config: {p}", file=sys.stderr)
-    hubs = [HubSettings(args.host)] if args.host else list(settings.hubs)
+    known = {h.host: h for h in settings.hubs}
+    hubs = [known.get(args.host, HubSettings(args.host))] if args.host else list(settings.hubs)
     if not hubs:
         print("No hubs configured. Run: mcp-server-harmony check --host <ip>  (or pass --host)", file=sys.stderr)
         return 2
@@ -155,6 +174,10 @@ async def _cmd_export(args: argparse.Namespace) -> int:
     taken: set[str] = set()
     failed = 0
     for h in hubs:
+        if (why := await harmony_ng_refusal(h, settings)) is not None:
+            failed += 1
+            print(why, file=sys.stderr)
+            continue
         r = await export_hub(
             h.host,
             h.name,
@@ -183,39 +206,56 @@ async def _cmd_export(args: argparse.Namespace) -> int:
 
 # --- simulate -----------------------------------------------------------------------------
 SIM_HUBS = (("living_room", "Living Room", "127.0.0.1", 12345678), ("den", "Den", "127.0.0.2", 87654321))
+# simulate --ng: a hub that runs Harmony-NG. Its own address, since the probe asks a host, not a port.
+SIM_NG = ("Office", "127.0.0.3")
 
 
 async def _cmd_simulate(args: argparse.Namespace, ready: asyncio.Event | None = None) -> int:
     from .sim.fake_hub import FakeHub, load_fixture
+    from .sim.fake_ng import FakeHarmonyNg
 
     fakes = [
         FakeHub(load_fixture(fixture), name=name, host=host, port=args.port, remote_id=rid, step_delay=args.step_delay)
         for fixture, name, host, rid in SIM_HUBS[: args.hubs]
     ]
+    # getattr: a Namespace built by hand (the tests) may predate --ng.
+    ng_port: int = getattr(args, "ng_port", NG_PORT)
+    ng = FakeHarmonyNg(name=SIM_NG[0], host=SIM_NG[1], port=ng_port) if getattr(args, "ng", False) else None
     try:
         for f in fakes:
             await f.start()
+        if ng is not None:
+            await ng.start()
     except OSError as exc:
         print(
-            f"Couldn't start a fake hub: {exc}. Is port {args.port} free? (On macOS add the second loopback "
-            "address first: sudo ifconfig lo0 alias 127.0.0.2.)",
+            f"Couldn't start a fake hub: {exc}. Is port {args.port} (or {ng_port}) free? (On macOS add the other "
+            "loopback addresses first: sudo ifconfig lo0 alias 127.0.0.2, and 127.0.0.3 for --ng.)",
             file=sys.stderr,
         )
         for f in fakes:
             await f.stop()
+        if ng is not None:
+            await ng.stop()
         return 1
     cfg_dir = Path(args.write_config) if args.write_config else None
     if cfg_dir is not None:
         cfg_dir.mkdir(parents=True, exist_ok=True)
-        doc: dict[str, object] = {"protocol": "WEBSOCKETS", "hubs": [{"host": f.host} for f in fakes]}
+        hubs: list[dict[str, str]] = [{"host": f.host} for f in fakes]
+        if ng is not None:
+            hubs.append({"host": ng.host, "name": ng.name})
+        doc: dict[str, object] = {"protocol": "WEBSOCKETS", "hubs": hubs}
         if args.port != 8088:
             doc["port"] = args.port
+        if ng is not None and ng.port != NG_PORT:
+            doc["ng_port"] = ng.port
         (cfg_dir / "config.json").write_text(json.dumps(doc, indent=2) + "\n")
     print("Fake Harmony hubs (verified-against-nothing: they implement the protocol as aioharmony expects it):")
     for f in fakes:
         print(
             f"  {f.name:<12} {f.host}:{f.port}  activities: {', '.join(a['label'] for a in f.config['activity'][1:])}"
         )
+    if ng is not None:
+        print(f"  {ng.name:<12} {ng.host}:{ng.port}  Harmony-NG {ng.version} (/health only: shown, never connected)")
     target = cfg_dir or config_dir()
     print(f"\nIn another terminal:\n  HARMONY_CONFIG_DIR={target} mcp-server-harmony doctor")
     print(f"  HARMONY_CONFIG_DIR={target} mcp-server-harmony serve      # or add it to Claude Code/Desktop")
@@ -235,6 +275,8 @@ async def _cmd_simulate(args: argparse.Namespace, ready: asyncio.Event | None = 
     finally:
         for f in fakes:
             await f.stop()
+        if ng is not None:
+            await ng.stop()
 
 
 async def _cmd_call(args: argparse.Namespace) -> int:
@@ -361,6 +403,8 @@ def build_parser() -> argparse.ArgumentParser:
     sim.add_argument("--step-delay", type=float, default=0.4, help="seconds per device while an activity starts")
     sim.add_argument("--write-config", metavar="DIR", help="write a config.json pointing at the fake hubs to DIR")
     sim.add_argument("--flaky", type=float, metavar="SECONDS", help="drop every connection every SECONDS")
+    sim.add_argument("--ng", action="store_true", help="also run a Harmony-NG hub (its /health only) on 127.0.0.3")
+    sim.add_argument("--ng-port", type=int, default=NG_PORT, help="port for the Harmony-NG hub's /health (8089)")
     return parser
 
 

@@ -307,6 +307,19 @@ ASSUMPTIONS: tuple[Assumption, ...] = (
         "feature, not this one",
         "low",
     ),
+    Assumption(
+        "H-NG-HEALTH",
+        "A hub running Harmony-NG answers GET http://<hub>:8089/health, without credentials and without a "
+        'redirect, with HTTP 200 and a small JSON object whose "service" is "hub_daemon" and whose "version" '
+        "is its firmware version; a hub on stock firmware, with or without Melodious, has nothing listening on "
+        "8089. firmware.probe takes only that answer as Harmony-NG, so a different one would leave a converted "
+        "hub looking like an unreachable stock hub (never the reverse).",
+        "Harmony-NG docs/API.md at tag v4.0.0, sections 1 and 1.1 (unchanged on main as of 2026-12-13 apart from "
+        "the web app's /app/ redirect, which /health doesn't take); Melodious (schlambos/harmony-hub-control) "
+        "source: nothing it installs on the hub listens on 8089",
+        "medium",
+        note="Not tried on a Harmony-NG hub, and no stock or Melodious hub has been probed on 8089 yet.",
+    ),
 )
 
 # by_id, not a dict comprehension: a repeated id fails at import instead of silently dropping an entry.

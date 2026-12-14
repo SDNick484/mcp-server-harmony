@@ -59,8 +59,13 @@ mcp-server-harmony check --host <living room ip>
 mcp-server-harmony check --host <den ip>
 ```
 
-Expected for each: `<Name> (firmware <x>, WEBSOCKETS) at x.x.x.<n>`, then its activities and
+Expected for each: `<Name> (firmware <x>, WEBSOCKETS, backend stock) at x.x.x.<n>`, then its activities and
 devices, then `Saved to .../config.json`. The name should be the one set in the Harmony app.
+
+`check` first asks the hub whether it runs Harmony-NG (`GET :8089/health`, **H-NG-HEALTH**). A stock
+hub, or one with Melodious, should say `backend stock` as above. A hub on Harmony-NG should instead print
+`<ip> runs Harmony-NG <version>. ...` and not be saved. If you have one, keep the output: it is the first
+hardware evidence for **H-NG-HEALTH** (its own step comes with the native backend).
 
 Confirms: **H-PORT**, **H-PROVISION**, **H-NAME** (if the name matches the app's).
 
@@ -75,6 +80,7 @@ Expected:
 ```
 OK   config
 Hub Living Room at x.x.x.60:
+       backend   stock: Logitech protocol on 8088; no Harmony-NG: nothing answered on port 8089 (connection refused)
   OK   tcp       port 8088 open (<n> ms)
   OK   provision activeRemoteId <n>
   OK   connect   websocket up in <n> ms; firmware <x>; running: <activity or nothing (off)>
@@ -83,6 +89,11 @@ Hub Den at x.x.x.61:
   ...
 All checks passed.
 ```
+
+The `backend` line is **H-NG-HEALTH**: on stock firmware and on Melodious it should say `connection
+refused` on 8089. Anything else there (a timeout, an HTTP answer) means something does listen on 8089:
+record what. A Harmony-NG hub stops at `FAIL firmware  Harmony-NG <version>: hub_daemon answered /health
+on port 8089`, with nothing sent to its 8088.
 
 A `WARN Activity '<name>' exists on Living Room and Den` line is fine. It means tools will
 ask which hub, or take `Den/<name>`.
@@ -105,7 +116,7 @@ pytest -q tests/test_recorded.py      # each capture: parsed, and served back th
 Look the files over before committing them. They contain your activity and device names;
 account details, emails and tokens are removed.
 
-Confirms: **H-FRAMES**, **H-CONFIG-SHAPE** (if `test_recorded` passes).
+Confirms: **H-FRAMES**, **H-CONFIG-SHAPE** (if `test_recorded` passes), and the stock half of **H-NG-HEALTH**.
 
 ## 4. Dry run, and the names the model will use
 
@@ -636,6 +647,7 @@ Confirms: **H-COMMAND-NAMES** (step 4, for each input tried; also step 3 for the
 | `H-OFF-PUSH`       | 13   | low               | **verified 2026-11-12** for a power off from the Harmony app (step 13.4); the remote's Off button untried |
 | `H-COMMAND-NAMES`  | 14   | medium            | read from the two recorded configs only (every fixit input but "Smart TV" has its command); nothing sent yet |
 | `H-PRESS-UNTRACKED` | 14  | low               | step 14.5; a toggle-only device is the case that matters |
+| `H-NG-HEALTH`      | 2, 3 | medium           | stock and Melodious hubs: `connection refused` on 8089; a Harmony-NG hub gets its own step with the native backend |
 
 ## What to send back if something fails
 

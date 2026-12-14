@@ -244,6 +244,10 @@ async def harmony_get_status() -> HubsStatus:
     sleep_timer is a pending harmony_set_sleep_timer (when it fires, minutes left) or null. last_sleep_timer says how
     the previous one ended (fired, cancelled or failed, and why): nothing else tells you when a timer fires, so
     check here after the time has passed.
+
+    backend is how this server talks to the hub: "stock" (Logitech's protocol) or "harmony-ng" (open firmware this
+    server can't use yet). problem, when not null, says why a hub can't be used and what the user can do: pass it on
+    rather than retrying.
     """
     r = await ready_hubs()
     status: HubsStatus = {"dry_run": r.settings.dry_run, "hubs": [h.snapshot() for h in r.hubs]}

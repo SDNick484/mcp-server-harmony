@@ -5,6 +5,9 @@ work" doesn't say which. So each hub is checked one layer at a time, and the
 first failure says what it means and what to try:
 
   1. config     - config.json parses; hosts are valid (Settings.problems)
+     backend    - which firmware: an `auto` hub is asked whether it runs Harmony-NG (firmware.py). A
+                  Harmony-NG hub stops here, with a failed `firmware` check: nothing is sent to its 8088
+                  (its unauthenticated shim, if on), as the server wouldn't either
   2. tcp        - something accepts a connection on the hub's port (H-PORT)
   3. provision  - the HTTP provisioning request returns activeRemoteId (H-PROVISION)
   4. connect    - aioharmony's full connect: websocket, config, name, state
@@ -33,9 +36,11 @@ import aioharmony.hubconnector_websocket as ws_connector
 import aiohttp
 from aioharmony.harmonyapi import HarmonyAPI
 
+from . import firmware
 from .assumptions import ASSUMPTIONS, contradicted, unverified
 from .catalog import Catalog
 from .config import HubSettings, Settings
+from .firmware import NG_PORT
 from .logsafe import redact
 from .registry import doctor_summary
 
@@ -79,6 +84,10 @@ class Check:
 class HubReport:
     host: str
     name: str | None = None
+    # "stock" or "harmony-ng" (firmware.py), with why, and the version a Harmony-NG hub reported.
+    backend: str | None = None
+    backend_detail: str = ""
+    firmware_version: str | None = None
     checks: list[Check] = field(default_factory=list)
     activities: list[str] = field(default_factory=list)
     devices: list[str] = field(default_factory=list)
@@ -146,9 +155,37 @@ async def _provision(host: str, port: int, timeout: float) -> dict[str, Any]:
         return data
 
 
+async def _backend(hub: HubSettings, settings: Settings, report: HubReport) -> bool:
+    """Which firmware the hub runs. True: go on to the 8088 checks; False: a failed `firmware` check says why not."""
+    if hub.backend == "stock":
+        report.backend = "stock"
+        report.backend_detail = '"backend": "stock" in config.json, so Harmony-NG is not asked for'
+        return True
+    fw = await firmware.probe(hub.host, port=settings.ng_port or NG_PORT)
+    if fw.is_harmony_ng or hub.backend == "harmony-ng":
+        report.backend = "harmony-ng"
+        report.firmware_version = fw.version
+        if fw.is_harmony_ng:
+            detail = f"Harmony-NG {fw.version or '(version not reported)'}: {fw.detail}"
+        else:
+            detail = f'"backend": "harmony-ng" in config.json, but Harmony-NG didn\'t answer: {fw.detail}'
+        hint = firmware.not_supported(hub.name or hub.host, fw.version, last=fw, configured=hub.backend == "harmony-ng")
+        if not fw.is_harmony_ng:
+            hint += " Is this the hub's address, and is Harmony-NG running on it? (ASSUMPTION H-NG-HEALTH)"
+        report.checks.append(Check("firmware", False, detail, hint))
+        return False
+    report.backend = "stock"
+    report.backend_detail = f"Logitech protocol on 8088; no Harmony-NG: {fw.detail}"
+    return True
+
+
 async def check_hub(hub: HubSettings, settings: Settings, timeout: float, dump_dir: Path | None) -> HubReport:
     port = settings.port or ws_connector.DEFAULT_HUB_PORT
     report = HubReport(hub.host, hub.name)
+
+    # Firmware first: a Harmony-NG hub isn't contacted on 8088 at all.
+    if not await _backend(hub, settings, report):
+        return report
 
     # 2. TCP
     t0 = time.perf_counter()
@@ -289,6 +326,8 @@ def render(report: Report) -> str:
         lines.append("OK   config")
     for h in report.hubs:
         lines.append(f"Hub {h.name or '(name unknown)'} at {h.host}:")
+        if h.backend_detail:
+            lines.append(f"  {'':<4} {'backend':<9} {h.backend}: {h.backend_detail}")
         for c in h.checks:
             lines.append(f"  {'OK  ' if c.ok else 'FAIL'} {c.step:<9} {c.detail}")
             if c.hint:

@@ -1,8 +1,11 @@
 """Settings: which hubs, and what to call them.
 
-A Harmony hub's local API needs no pairing and no credentials: anything on the
-LAN that can reach TCP 8088 (websocket API) can control it. So, unlike
-mcp-server-shieldtv, there is nothing secret to store, only addresses.
+A stock Harmony hub's local API needs no pairing and no credentials: anything on
+the LAN that can reach TCP 8088 (websocket API) can control it. The one secret
+is for a hub running Harmony-NG (firmware.py): its own API takes a personal
+access token, ``"token"`` in that hub's entry. It lives only here, in
+config.json in the state directory (owner-only), never on the command line or
+in the environment, and it never appears in a log line, an error or any output.
 
 One server can drive several hubs (say, one per TV). ``config.json``::
 
@@ -16,6 +19,12 @@ One server can drive several hubs (say, one per TV). ``config.json``::
 A hub may also list channel favorites, a name for each number harmony_tune_channel can press::
 
     {"host": "192.168.1.60", "name": "Living Room", "channels": {"ESPN": "702", "KQED": "9.1"}}
+
+A hub may say which firmware it runs, ``"backend"``: ``"auto"`` (the default: ask the hub, see
+firmware.py), ``"stock"`` (Logitech's protocol on 8088, whatever the hub runs; on a Harmony-NG hub
+that is its unauthenticated shim, so it is a deliberate choice) or ``"harmony-ng"``::
+
+    {"host": "192.0.2.62", "name": "Office", "backend": "harmony-ng", "token": "pat_..."}
 
 ``name`` is optional. Each hub has its own name, set in the Harmony app
 (aioharmony reports it as ``friendlyName``), and ``check`` saves that name here
@@ -48,10 +57,11 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from .channels import favorite, looks_like_number, number_problem
 from .limits import VOLUME_UP_LIMIT
+from .logsafe import register_custom_pattern
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +70,14 @@ log = logging.getLogger(__name__)
 # can re-enable it), so on a current hub websockets is what works; forcing it
 # skips the fallback race.
 Protocol = Literal["WEBSOCKETS", "XMPP"]
+
+# Which firmware a hub runs, as config.json says it (firmware.py has what each means).
+BackendSetting = Literal["auto", "stock", "harmony-ng"]
+BACKENDS: tuple[str, ...] = get_args(BackendSetting)
+# Harmony-NG's personal access tokens are "pat_" and 32 hex digits, its session tokens "hht_" and more (its
+# docs/API.md 11.2, 11.3). Redacted in every log line and output, configured or not, on top of the exact
+# configured value (load_settings registers that).
+_TOKEN_SHAPE = r"\b(pat|hht)_[0-9A-Za-z]{8,}"
 
 
 def config_dir() -> Path:
@@ -77,6 +95,11 @@ class HubSettings:
     # Favorite channels, name -> number ("ESPN": "702"). Channel lineups differ per TV provider, so
     # they belong to a hub, not to the server. Validated in _channels; only good entries get here.
     channels: dict[str, str] = field(default_factory=dict)
+    # "auto" asks the hub at startup and after a connection failure (firmware.py); "stock" never asks.
+    backend: BackendSetting = "auto"
+    # Harmony-NG's personal access token, for its own API (the native backend, not there yet). Kept out
+    # of repr, so a log line or a traceback that prints the settings can't carry it.
+    token: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -86,6 +109,8 @@ class Settings:
     # Overrides aioharmony's fixed port 8088 for *every* hub. Only useful
     # against the simulator (a real hub always listens on 8088).
     port: int | None = None
+    # Overrides Harmony-NG's port 8089 for the firmware probe, the same way: only the simulator needs it.
+    ng_port: int | None = None
     # Read the hubs for real, but send nothing that changes anything; every
     # write reports what it would have sent (HARMONY_DRY_RUN=1, serve --dry-run).
     dry_run: bool = False
@@ -209,6 +234,31 @@ def _channels(raw: Any, hub: str, problems: list[str]) -> dict[str, str]:
     return out
 
 
+def _backend(raw: Any, hub: str, problems: list[str]) -> BackendSetting:
+    if raw is None:
+        return "auto"
+    if raw in BACKENDS:
+        return raw  # type: ignore[no-any-return]
+    problems.append(f"ignoring backend {raw!r} for hub {hub} in config.json: expected auto, stock or harmony-ng")
+    return "auto"
+
+
+def _token(raw: Any, hub: str, problems: list[str]) -> str | None:
+    """A hub's Harmony-NG token. Every problem names the hub, never the value: a typo is still a secret."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        problems.append(f"ignoring token for hub {hub} in config.json: expected the token as a non-empty string")
+        return None
+    token = raw.strip()
+    if len(token) > 512 or any(ch.isspace() or not ch.isprintable() for ch in token):
+        problems.append(f"ignoring token for hub {hub} in config.json: it has spaces or control characters in it")
+        return None
+    # The exact value, so even a token of an unexpected shape is redacted wherever logsafe applies.
+    register_custom_pattern(re.escape(token))
+    return token
+
+
 def _file_hubs(data: dict[str, Any], problems: list[str] | None = None) -> list[HubSettings]:
     """The hubs in config.json, in order, without duplicates."""
     problems = [] if problems is None else problems
@@ -226,6 +276,8 @@ def _file_hubs(data: dict[str, Any], problems: list[str] | None = None) -> list[
                 host,
                 name.strip() if isinstance(name, str) and name.strip() else None,
                 _channels(e.get("channels"), host, problems),
+                _backend(e.get("backend"), host, problems),
+                _token(e.get("token"), host, problems),
             )
         else:
             problems.append(f"ignoring hub entry {e!r} in config.json: expected a host or {{host, name}}")
@@ -241,6 +293,7 @@ def _file_hubs(data: dict[str, Any], problems: list[str] | None = None) -> list[
 
 
 def load_settings() -> Settings:
+    register_custom_pattern(_TOKEN_SHAPE, r"\1_[redacted]")  # here, not at import: a test may clear the rules
     problems: list[str] = []
     data = _read_json(config_dir() / "config.json", problems)
     hubs = _file_hubs(data, problems)
@@ -253,9 +306,8 @@ def load_settings() -> Settings:
             if (why := _host_problem(host)) is not None:
                 problems.append(f"ignoring a hub from HARMONY_HOSTS: {why}")
             else:
-                hubs.append(
-                    HubSettings(host, known[host].name, known[host].channels) if host in known else HubSettings(host)
-                )
+                # Everything config.json says about a host it also lists: name, channels, backend, token.
+                hubs.append(known.get(host, HubSettings(host)))
     seen: dict[str, str] = {}
     for h in hubs:
         if h.name:
@@ -270,20 +322,41 @@ def load_settings() -> Settings:
     if protocol not in (None, "WEBSOCKETS", "XMPP"):
         problems.append(f"ignoring protocol {protocol!r} in config.json: expected WEBSOCKETS or XMPP")
         protocol = None
-    port = data.get("port")
-    if port is not None and not (isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536):
-        problems.append(f"ignoring port {port!r} in config.json: expected a number from 1 to 65535")
-        port = None
+    port = _port(data, "port", problems)
+    ng_port = _port(data, "ng_port", problems)
+    if any(h.token for h in hubs):
+        _check_private(config_dir() / "config.json", problems)
     return Settings(
         hubs=tuple(hubs),
         protocol=protocol,
         port=port,
+        ng_port=ng_port,
         dry_run=_flag(os.environ.get("HARMONY_DRY_RUN")),
         history=_history_enabled(os.environ.get("HARMONY_HISTORY"), data, problems),
         feedback=_feedback_enabled(os.environ.get("HARMONY_FEEDBACK"), data, problems),
         volume_up_limit=_volume_up_limit(os.environ.get("HARMONY_VOLUME_UP_LIMIT"), data, problems),
         problems=tuple(problems),
     )
+
+
+def _port(data: dict[str, Any], key: str, problems: list[str]) -> int | None:
+    port = data.get(key)
+    if port is not None and not (isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536):
+        problems.append(f"ignoring {key} {port!r} in config.json: expected a number from 1 to 65535")
+        return None
+    return port
+
+
+def _check_private(path: Path, problems: list[str]) -> None:
+    """A token in a file other users can read is a token they have. The deployed state directory is 0700."""
+    if os.name != "posix":
+        return
+    try:
+        mode = path.stat().st_mode
+    except OSError:
+        return
+    if mode & 0o077:
+        problems.append(f"{path} holds a Harmony-NG token but other users can read it; run: chmod 600 {path}")
 
 
 def _volume_up_limit(env: str | None, data: dict[str, Any], problems: list[str]) -> int:
@@ -305,19 +378,22 @@ def _volume_up_limit(env: str | None, data: dict[str, Any], problems: list[str])
 def save_hub(host: str, name: str | None) -> Path:
     """Add a hub to config.json, or fill in its name if it has none yet.
 
-    Keeps every other hub and key. Rewrites the single-hub form as a list.
+    Keeps every other hub and key, and every key of a hub's entry but its name as written (channels,
+    backend, token). Rewrites the single-hub form as a list. Writes the file owner-only, since it may
+    hold a Harmony-NG token.
     """
     d = config_dir()
     d.mkdir(parents=True, exist_ok=True)
     path = d / "config.json"
     data = _read_json(path)
     hubs = _file_hubs(data)
-    # Keep each hub's "channels" as written. Rewriting it from the parsed settings would silently drop
-    # an entry that failed validation, and the owner's typo is theirs to fix, not ours to delete.
-    raw_channels = {
-        e["host"].strip(): e["channels"]
+    # Keep each hub's other keys ("channels", "backend", "token") as written. Rewriting them from the parsed
+    # settings would silently drop an entry that failed validation, and the owner's typo is theirs to fix,
+    # not ours to delete. reversed(): the first entry for a host wins, as it does when loading.
+    raw_extra = {
+        e["host"].strip(): {k: v for k, v in e.items() if k not in ("host", "name")}
         for e in reversed(data.get("hubs") or [])
-        if isinstance(e, dict) and isinstance(e.get("host"), str) and "channels" in e
+        if isinstance(e, dict) and isinstance(e.get("host"), str)
     }
     data.pop("host", None)
     for i, h in enumerate(hubs):
@@ -327,13 +403,15 @@ def save_hub(host: str, name: str | None) -> Path:
             break
     else:
         hubs.append(HubSettings(host, name))
-    data["hubs"] = [
-        {
-            "host": h.host,
-            **({"name": h.name} if h.name else {}),
-            **({"channels": raw_channels[h.host]} if h.host in raw_channels else {}),
-        }
-        for h in hubs
-    ]
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    data["hubs"] = [{"host": h.host, **({"name": h.name} if h.name else {}), **raw_extra.get(h.host, {})} for h in hubs]
+    _write_private(path, json.dumps(data, indent=2) + "\n")
     return path
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Write a file only its owner can read (0600 on POSIX), even if it existed with wider permissions."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        if hasattr(os, "fchmod"):
+            os.fchmod(f.fileno(), 0o600)
+        f.write(text)
