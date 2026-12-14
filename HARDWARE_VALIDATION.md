@@ -64,8 +64,8 @@ devices, then `Saved to .../config.json`. The name should be the one set in the 
 
 `check` first asks the hub whether it runs Harmony-NG (`GET :8089/health`, **H-NG-HEALTH**). A stock
 hub, or one with Melodious, should say `backend stock` as above. A hub on Harmony-NG should instead print
-`<ip> runs Harmony-NG <version>. ...` and not be saved. If you have one, keep the output: it is the first
-hardware evidence for **H-NG-HEALTH** (its own step comes with the native backend).
+`<ip> runs Harmony-NG <version>. ...` and not be saved (add it by hand, with its token: step 15). If you
+have one, keep the output: it is the first hardware evidence for **H-NG-HEALTH**.
 
 Confirms: **H-PORT**, **H-PROVISION**, **H-NAME** (if the name matches the app's).
 
@@ -620,6 +620,54 @@ mcp-server-harmony call start_activity activity="$ACT" hub="$HUB"
 Confirms: **H-COMMAND-NAMES** (step 4, for each input tried; also step 3 for the power names) and
 **H-PRESS-UNTRACKED** (step 5).
 
+## 15. A Harmony-NG hub (the native backend)
+
+Needs one hub converted to Harmony-NG v4.0.0, with authentication on and a personal access token with role
+`user` (README, [Creating a token](README.md#creating-a-token)), and at least one stock or Melodious hub still
+configured beside it. Put the Harmony-NG hub in `config.json` by hand with `"token"` (and `chmod 600` the
+file); `check` leaves it alone. Run every `call` with `-v` and keep the output: the `harmony_mcp.ng_client`
+lines are the evidence. Never paste the token anywhere: the output should never show it, and if it does, that
+is a bug to report (and the token to revoke).
+
+```sh
+NG="Office"; ACT="Watch TV"; OTHER="Watch Shield"; DEV="Office TV"    # yours here
+mcp-server-harmony doctor
+```
+
+1. **Doctor.** For the Harmony-NG hub: `backend harmony-ng`, then `OK firmware Harmony-NG 4.0.0`, `OK token
+   accepted`, `OK api` with the version and what is running, `OK catalog` with its activities and devices. Every
+   other hub still shows `backend stock` and its 8088 checks. Confirms **H-NG-HEALTH** on a Harmony-NG hub,
+   **H-NG-AUTH** and **H-NG-INVENTORY** (the names should match Harmony-NG's web UI).
+2. **A bad token.** Change one character of the token in `config.json` and run `doctor` again: `FAIL token the
+   hub refused the token (HTTP 401)` with the how-to. Then `call -v get_status`: the hub has `reachable: false`
+   and a `problem` saying the token was refused, and the `-v` output shows one refusal, not a retry loop. Put the
+   right token back. **H-NG-AUTH**
+3. **Status.** `call get_status`: `backend: "harmony-ng"`, `firmware` the Harmony-NG version, `problem: null`,
+   and `power`/`current_activity` as the hub shows them.
+4. **The physical remote.** Run `serve` (or Claude with the server connected) and start `$ACT` from the
+   remote, or from Harmony-NG's web UI. Within a second `get_status` shows `transition` (`starting $ACT`, or
+   `starting an activity` before the hub named it) and then `$ACT` running, and `get_history` has the change
+   with `source: elsewhere`. **H-NG-STATE**, **H-NG-PROGRESS** (whether the transition was named before it
+   finished)
+5. **Start, switch and power off from Claude.** `start_activity` `$OTHER` on `$NG`: `done` once the hub reports
+   it running (time it); then `$ACT` (a switch, no power off in between); then `power_off hub="$NG"`. Each
+   `sent` names `start_activity` or `stop_activity`. **H-NG-START**, **H-NG-STATE**
+6. **A press.** With `$ACT` running, `send_command command=VolumeUp device="$DEV" repeat=2 hub="$NG"`: two
+   steps, `sent` names `send_command`. Without `device`, the same call is refused, naming the activity's devices
+   (Harmony-NG routes no buttons). Then `tune_channel channel=5 device="$DEV" hub="$NG"` if the TV has digits.
+   **H-NG-SEND**
+7. **The busy guard.** Start `$OTHER` and, while it is still starting, `send_command command=Mute device="$DEV"
+   hub="$NG"`: refused as busy, and nothing reaches the TV. **H-NG-STATE**
+8. **Reconnect.** Unplug the hub's power for 30 s and plug it back. `get_status` shows it unreachable, then
+   reachable again within about a minute of the hub finishing its boot, showing what the hub runs now (off,
+   after a power cut). The `-v` log shows the retries with growing waits and never the token. Then rename an
+   activity in the web UI: the new name shows in `list_activities` without a restart. **H-NG-CONFIG-PUSH**
+9. **The other hubs.** Throughout, the stock or Melodious hub keeps working (`start_activity` and a press on it),
+   and `get_status` shows it `backend: "stock"`.
+
+Confirms: **H-NG-HEALTH** (1), **H-NG-AUTH** (1, 2), **H-NG-INVENTORY** (1), **H-NG-STATE** (4, 5, 7),
+**H-NG-PROGRESS** (4), **H-NG-START** (5), **H-NG-SEND** (6), **H-NG-CONFIG-PUSH** (8).
+
 ---
 
 ## Which step confirms what
@@ -647,7 +695,14 @@ Confirms: **H-COMMAND-NAMES** (step 4, for each input tried; also step 3 for the
 | `H-OFF-PUSH`       | 13   | low               | **verified 2026-11-12** for a power off from the Harmony app (step 13.4); the remote's Off button untried |
 | `H-COMMAND-NAMES`  | 14   | medium            | read from the two recorded configs only (every fixit input but "Smart TV" has its command); nothing sent yet |
 | `H-PRESS-UNTRACKED` | 14  | low               | step 14.5; a toggle-only device is the case that matters |
-| `H-NG-HEALTH`      | 2, 3 | medium           | stock and Melodious hubs: `connection refused` on 8089; a Harmony-NG hub gets its own step with the native backend |
+| `H-NG-HEALTH`      | 2, 3, 15 | medium       | stock and Melodious hubs: `connection refused` on 8089; a Harmony-NG hub in step 15.1 |
+| `H-NG-AUTH`        | 15   | medium            | 15.1 (accepted) and 15.2 (one 401, no loop) |
+| `H-NG-INVENTORY`   | 15   | medium            | 15.1: names as Harmony-NG's web UI shows them |
+| `H-NG-STATE`       | 15   | medium            | 15.4, 15.5, 15.7 |
+| `H-NG-PROGRESS`    | 15   | low               | 15.4: was a start from the remote named before it finished? |
+| `H-NG-START`       | 15   | medium            | 15.5 |
+| `H-NG-SEND`        | 15   | medium            | 15.6 |
+| `H-NG-CONFIG-PUSH` | 15   | medium            | 15.8 (a rename in the web UI) |
 
 ## What to send back if something fails
 

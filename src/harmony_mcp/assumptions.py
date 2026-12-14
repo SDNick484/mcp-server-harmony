@@ -48,6 +48,10 @@ _HW_2026_11_04 = (
     "2026-11-04, Office Hub and Bedroom Hub (firmware 4.15.600) driven through this server from a Claude session"
 )
 
+# Harmony-NG's native API (ng_client.py): from its docs, at the tag the hub will run.
+_NG_DOCS = "Harmony-NG docs/API.md at tag v4.0.0, "
+_NG_NOTE = "Simulator only (sim/fake_ng_hub.py implements the docs); not tried on a Harmony-NG hub yet (step 15)."
+
 ASSUMPTIONS: tuple[Assumption, ...] = (
     Assumption(
         "H-PORT",
@@ -319,6 +323,69 @@ ASSUMPTIONS: tuple[Assumption, ...] = (
         "source: nothing it installs on the hub listens on 8089",
         "medium",
         note="Not tried on a Harmony-NG hub, and no stock or Melodious hub has been probed on 8089 yet.",
+    ),
+    Assumption(
+        "H-NG-AUTH",
+        "Harmony-NG accepts a personal access token (pat_...) as `Authorization: Bearer <token>` on its REST routes "
+        "and on the WebSocket upgrade, and answers a missing, unknown or revoked token with HTTP 401 (403 for a role "
+        "without the right), refusing the upgrade rather than opening a socket. A token with role user may read "
+        "status, inventory, activities and the current activity, and start, power off and send commands.",
+        _NG_DOCS + "sections 11.3 to 11.6",
+        "medium",
+        note=_NG_NOTE,
+    ),
+    Assumption(
+        "H-NG-INVENTORY",
+        "GET /api/inventory answers {devices: [{id, name, manufacturer, model, commands: [{name, ...}]}]} and GET "
+        "/api/activities {activities: [{id, name, deviceIds, startSequence, stopSequence}], currentId, state}, with "
+        "ids as plain decimal strings; activities carry no button routing and no per-device expected state.",
+        _NG_DOCS + "sections 3.1, 4.1 and 4.6",
+        "medium",
+        note=_NG_NOTE,
+    ),
+    Assumption(
+        "H-NG-STATE",
+        "The WebSocket's first frame is a snapshot with the current activity_state, and every change of the "
+        "orchestrator state is pushed as activity_state: state 0 idle (activity -1), 1 starting (activity still the "
+        "previous one), 2 running, 3 stopping. A transition is over when state is 2 or 0 again. Background steps "
+        "after an activity's Switched marker may still be sent then (sending), which the busy guard doesn't cover.",
+        _NG_DOCS + "sections 4.2, 10.2, 10.8 and 10.14",
+        "medium",
+        note=_NG_NOTE,
+    ),
+    Assumption(
+        "H-NG-PROGRESS",
+        "While an activity starts, its activity_progress frames carry the target as activityId (and stateCode 1), "
+        "which is how a start begun elsewhere (the remote) is named before it finishes.",
+        _NG_DOCS + "section 10.9 (its example only)",
+        "low",
+        note=_NG_NOTE,
+    ),
+    Assumption(
+        "H-NG-START",
+        "start_activity and stop_activity on the WebSocket are acknowledged (ack with our msgId) with state "
+        "starting or stopping once the transition has begun, or queued behind a running one; a power off while "
+        "everything is off may push nothing, so a get_state right after the ack settles it.",
+        _NG_DOCS + "sections 4.3, 4.4, 10.4 and 10.5",
+        "medium",
+        note=_NG_NOTE,
+    ),
+    Assumption(
+        "H-NG-SEND",
+        "send_command takes one device id and one command name or a list, with num_repeats, delay_secs (between "
+        "commands) and hold_secs (each press held), runs them as one job and acknowledges when the job is taken "
+        "(not when it ends); an unknown device or command is refused with code 404.",
+        _NG_DOCS + "sections 5.1 and 10.3",
+        "medium",
+        note=_NG_NOTE,
+    ),
+    Assumption(
+        "H-NG-CONFIG-PUSH",
+        "An edit to devices or activities (web UI, app, import) is pushed as config_changed naming the files "
+        "(devices, activities), after which the inventory is read again over REST.",
+        _NG_DOCS + "section 10.10",
+        "medium",
+        note=_NG_NOTE,
     ),
 )
 

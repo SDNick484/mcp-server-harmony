@@ -245,9 +245,10 @@ async def harmony_get_status() -> HubsStatus:
     the previous one ended (fired, cancelled or failed, and why): nothing else tells you when a timer fires, so
     check here after the time has passed.
 
-    backend is how this server talks to the hub: "stock" (Logitech's protocol) or "harmony-ng" (open firmware this
-    server can't use yet). problem, when not null, says why a hub can't be used and what the user can do: pass it on
-    rather than retrying.
+    backend is how this server talks to the hub: "stock" (Logitech's protocol) or "harmony-ng" (open firmware, through
+    its own API). On a harmony-ng hub, name the device for buttons: its activities don't route them. problem, when not
+    null, says why a hub can't be used and what the user can do (a missing or refused token): pass it on rather than
+    retrying.
     """
     r = await ready_hubs()
     status: HubsStatus = {"dry_run": r.settings.dry_run, "hubs": [h.snapshot() for h in r.hubs]}
@@ -384,7 +385,7 @@ async def harmony_send_command(
     r = await ready_hubs()
     if device is None:
         h, act = r.running(hub)
-        pool, where = act.commands, f"activity {act.name}"
+        pool, where = r.activity_buttons(h, act), f"activity {act.name}"
     else:
         h, dev = r.device(device, hub)
         pool, where = dev.commands, f"device {dev.name}"
@@ -535,7 +536,7 @@ async def harmony_tune_channel(
         hub = fav_hub.name  # a favorite belongs to one hub, so that's the hub the call is about
     if device is None:
         h, act = r.running(hub)
-        pool, where = act.commands, f"activity {act.name}"
+        pool, where = r.activity_buttons(h, act), f"activity {act.name}"
     else:
         h, dev = r.device(device, hub)
         pool, where = dev.commands, f"device {dev.name}"
@@ -645,6 +646,15 @@ async def harmony_fix_device(
     """
     r = await ready_hubs()
     h, dev = r.device(device, hub)
+    if h.catalog.origin == "harmony-ng":
+        # Harmony-NG keeps no fixit (docs/API.md 4.1, 4.6): nothing says what the activity expects of the device,
+        # and reading it off the start sequence would be a guess. Its own Help (4.11) is admin-only and asks
+        # its own questions, so it isn't used either.
+        raise HarmonyError(
+            f"{h.name} runs Harmony-NG, whose configuration doesn't record what each activity expects of a device "
+            f"(power, input), so this tool can't decide what {dev.name} needs. Press the command yourself with "
+            "harmony_send_command and device=..., e.g. PowerOn or the input's command, after checking with the user."
+        )
     h.require_idle(f"fix {dev.name}")
     act = h.current_activity()
     if act is None:

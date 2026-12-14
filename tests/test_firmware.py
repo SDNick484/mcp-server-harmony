@@ -1,9 +1,10 @@
 """Stock or Harmony-NG: the firmware probe, the per-hub backend setting, and what a Harmony-NG hub gets.
 
-Until the native backend exists, a hub found running Harmony-NG (or set to it) is never connected over
-8088, where Harmony-NG's Logitech shim, if on, has no authentication. It shows as unavailable, with a
-problem that says why and what the owner can opt into. These tests pin that, the probe's verdict for
-every answer it can get (ASSUMPTION H-NG-HEALTH), and that the token never leaves config.json.
+A hub found running Harmony-NG (or set to it) is never connected over 8088, where Harmony-NG's Logitech
+shim, if on, has no authentication: it is driven through its own API with its token (ng_client.py), and
+without a usable token it shows as unavailable, with a problem that says why and how to fix it. These
+tests pin that, the probe's verdict for every answer it can get (ASSUMPTION H-NG-HEALTH), and that the
+token never leaves config.json. The native backend itself is test_ng_client.py and test_ng_contract.py.
 
 Every server here listens on 127.0.0.1 with its own port, so all of it runs without extra loopback
 addresses, apart from the `simulate --ng` test at the end (127.0.0.3).
@@ -30,8 +31,9 @@ from harmony_mcp.config import HubSettings, load_settings, save_hub
 from harmony_mcp.doctor import render, run_doctor, to_json
 from harmony_mcp.firmware import MAX_BODY, Firmware
 from harmony_mcp.hubs import HubRegistry
+from harmony_mcp.ng_client import NgApi
 from harmony_mcp.sim.fake_hub import FakeHub, load_fixture
-from harmony_mcp.sim.fake_ng import FakeHarmonyNg
+from harmony_mcp.sim.fake_ng_hub import FakeHarmonyNg
 
 from .conftest import DEN, LIVING, WATCH_SHIELD, wait_until
 from .test_contract import eventually, free_port_on
@@ -323,7 +325,7 @@ async def test_an_auto_hub_running_harmony_ng_is_never_connected(fake):
         assert (s["reachable"], s["backend"], s["firmware"]) == (False, "harmony-ng", "4.0.0")
         assert s["problem"] is not None
         assert s["problem"].startswith(f"{LIVING} runs Harmony-NG 4.0.0.")
-        assert "native backend is not there yet" in s["problem"] and '"backend": "stock"' in s["problem"]
+        assert "config.json has none for this hub" in s["problem"] and "/api/auth/tokens" in s["problem"]
         with pytest.raises(HarmonyError) as err:
             c.require_idle("press")
         assert str(err.value) == s["problem"]
@@ -495,7 +497,7 @@ async def test_mixed_hubs_the_stock_one_works_and_the_other_says_why_not(mixed, 
     assert not r.is_error and r.structured_content["outcome"] == "done"
     assert fakes[LIVING].started == [WATCH_SHIELD]
     r = await mixed.call_tool("harmony_start_activity", {"activity": "Watch TV"})  # only the Den has it
-    assert r.is_error and "Den runs Harmony-NG, which this server can't use yet" in r.content[0].text
+    assert r.is_error and "Den can't be used right now; harmony_get_status says why" in r.content[0].text
     r = await mixed.call_tool("harmony_power_off", {"hub": "Den"})
     text = r.content[0].text if r.is_error else json.dumps(r.structured_content)
     assert "Den runs Harmony-NG 4.0.0" in text
@@ -503,19 +505,26 @@ async def test_mixed_hubs_the_stock_one_works_and_the_other_says_why_not(mixed, 
 
 
 # --- doctor and check ---------------------------------------------------------------------------
-async def test_doctor_stops_at_firmware_for_a_harmony_ng_hub(config_dir, monkeypatch):
+async def test_doctor_stops_at_the_token_for_a_harmony_ng_hub_without_one(config_dir, monkeypatch):
     monkeypatch.setattr(firmware, "probe", by_host(**{LIVING: NG}))
-    write(config_dir, {"hubs": [{"host": LIVING, "name": "Office", "token": TOKEN}]})
+    write(config_dir, {"hubs": [{"host": LIVING, "name": "Office"}]})
     report = await run_doctor(load_settings(), timeout=1)
     (hub,) = report.hubs
-    assert [c.step for c in hub.checks] == ["firmware"]  # no tcp: 8088 is not touched
+    assert [(c.step, c.ok) for c in hub.checks] == [("firmware", True), ("token", False)]  # no tcp: 8088 untouched
     assert (hub.backend, hub.firmware_version) == ("harmony-ng", "4.0.0") and not report.ok
     text = render(report)
-    assert "FAIL firmware  Harmony-NG 4.0.0: hub_daemon answered /health on port 8089" in text
-    assert "native backend is not there yet" in text
+    assert "OK   firmware  Harmony-NG 4.0.0: hub_daemon answered /health on port 8089" in text
+    assert "FAIL token     no token for this hub in config.json" in text and "/api/auth/tokens" in text
     doc = json.loads(to_json(report))
     assert doc["hubs"][0]["backend"] == "harmony-ng" and doc["hubs"][0]["firmware_version"] == "4.0.0"
-    assert TOKEN not in text and TOKEN not in to_json(report)
+
+
+async def test_doctor_fails_firmware_for_a_hub_set_to_harmony_ng_that_doesnt_answer(config_dir):
+    write(config_dir, {"hubs": [{"host": LIVING, "backend": "harmony-ng", "token": TOKEN}]})
+    report = await run_doctor(load_settings(), timeout=1)
+    (hub,) = report.hubs
+    assert [(c.step, c.ok) for c in hub.checks] == [("firmware", False)]
+    assert "H-NG-HEALTH" in render(report) and TOKEN not in render(report) + to_json(report)
 
 
 async def test_doctor_shows_the_backend_of_a_stock_hub(config_dir):
@@ -538,7 +547,7 @@ async def test_check_leaves_a_harmony_ng_hub_alone(config_dir, monkeypatch, caps
     before = (config_dir / "config.json").read_text()
     assert await cli._cmd_check(DEN) == 1
     assert f"{DEN} runs Harmony-NG 4.0.0" in capsys.readouterr().err
-    assert (config_dir / "config.json").read_text() == before  # not saved: the server can't use it yet
+    assert (config_dir / "config.json").read_text() == before  # not saved: it needs a token, added by hand
 
 
 async def test_export_leaves_a_harmony_ng_hub_alone(config_dir, monkeypatch, capsys, tmp_path):
@@ -553,10 +562,20 @@ async def test_export_leaves_a_harmony_ng_hub_alone(config_dir, monkeypatch, cap
 
 # --- the token is a secret ----------------------------------------------------------------------
 async def test_the_token_never_shows(config_dir, factory, monkeypatch, caplog, capsys):
-    """Not in a log line (even at DEBUG), an error, get_status, or doctor's output, whichever backend the hub has."""
+    """Not in a log line (even at DEBUG), an error, get_status, or doctor's output, whichever backend the hub has.
+
+    The Den runs Harmony-NG and refuses the token: the real NgApi against the fake hub (on 127.0.0.1), whose
+    own token differs, so the refusal is the real 401 path.
+    """
     from mcp import Client
 
     caplog.set_level(logging.DEBUG)
+    ng = FakeHarmonyNg(name="Den", token="pat_" + "9" * 32)
+    await ng.start()
+
+    def ng_factory(host: str, **kw: Any) -> NgApi:
+        return NgApi("127.0.0.1", **{**kw, "port": ng.port})
+
     write(
         config_dir,
         {
@@ -567,10 +586,10 @@ async def test_the_token_never_shows(config_dir, factory, monkeypatch, caplog, c
         },
     )
     monkeypatch.setattr(firmware, "probe", by_host(**{DEN: NG}))
-    monkeypatch.setattr(server, "HubRegistry", lambda s: HubRegistry(s, api_factory=factory))
+    monkeypatch.setattr(server, "HubRegistry", lambda s: HubRegistry(s, api_factory=factory, ng_factory=ng_factory))
     seen: list[str] = []
     async with Client(server.mcp) as c:
-        await wait_until(lambda: server.hubs().hubs[0].available)
+        await eventually(lambda: server.hubs().hubs[0].available and server.hubs().hubs[1].problem is not None)
         for name, args in [
             ("harmony_get_status", {}),
             ("harmony_start_activity", {"activity": "Watch TV", "hub": "Den"}),
@@ -579,10 +598,13 @@ async def test_the_token_never_shows(config_dir, factory, monkeypatch, caplog, c
         ]:
             r = await c.call_tool(name, args)
             seen.append(json.dumps(r.structured_content) + " ".join(getattr(p, "text", "") for p in r.content))
+    await ng.stop()
     report = await run_doctor(load_settings(), timeout=0.2)
     seen += [render(report), to_json(report), caplog.text, capsys.readouterr().err]
     assert all(TOKEN not in s for s in seen)
-    assert "Den runs Harmony-NG" in seen[1]  # the refusal did show; only the token didn't
+    assert "Den runs Harmony-NG and refused this server's token (HTTP 401)" in seen[0]  # the refusal showed
+    assert "Den can't be used right now" in seen[1]
+    assert ng.auth == ["wrong"]  # the token went to the hub once, in the header, and was not retried
     # And should anything ever log it, the redacting formatter takes out the configured value and the shape.
     assert TOKEN not in logsafe.redact(f"token {TOKEN} and pat_{'f' * 32}")
 
@@ -595,23 +617,24 @@ async def test_a_converted_hub_is_picked_up_after_a_reconnect(monkeypatch):
     port, ng_port = free_port_on("127.0.0.1"), free_port_on("127.0.0.1")
     monkeypatch.setattr(ws_connector, "DEFAULT_HUB_PORT", port)
     stock = FakeHub(load_fixture("living_room"), name="Living Room", port=port)
-    ng = FakeHarmonyNg(port=ng_port, version="4.0.0")
+    ng = FakeHarmonyNg(port=ng_port, version="4.0.0", token=TOKEN)
     await stock.start()
-    c = HubClient(HubSettings("127.0.0.1"), protocol="WEBSOCKETS", probe=REAL_PROBE, ng_port=ng_port)
+    c = HubClient(HubSettings("127.0.0.1", token=TOKEN), protocol="WEBSOCKETS", probe=REAL_PROBE, ng_port=ng_port)
     await c.start()
     try:
         await eventually(lambda: c.available)
         assert c.backend == "stock" and c.snapshot()["firmware"] == "4.15.600"
         await stock.stop()  # the hub reboots ...
         await ng.start()  # ... into Harmony-NG
-        await eventually(lambda: c.backend == "harmony-ng")
-        assert not c.available and c.snapshot()["firmware"] == "4.0.0"
+        await eventually(lambda: c.backend == "harmony-ng" and c.available)  # now through its own API
+        s = c.snapshot()
+        assert (s["firmware"], s["problem"]) == ("4.0.0", None) and c.catalog.origin == "harmony-ng"
         # Even with the shim on (a Logitech hub on 8088 again), nothing reconnects to it.
         shim = FakeHub(load_fixture("living_room"), name="Living Room", port=port)
         await shim.start()
         try:
             await asyncio.sleep(1.5)  # longer than aioharmony's own reconnect wait
-            assert shim.handshakes == 0 and not c.available
+            assert shim.handshakes == 0 and c.available and c.backend == "harmony-ng"
         finally:
             await shim.stop()
     finally:
@@ -626,7 +649,7 @@ async def test_the_server_end_to_end_with_a_harmony_ng_hub(tmp_path, monkeypatch
     monkeypatch.setattr(firmware, "probe", REAL_PROBE)
     port, ng_port = free_port_on("127.0.0.1"), free_port_on("127.0.0.1")
     stock = FakeHub(load_fixture("living_room"), name="Living Room", port=port)
-    ng = FakeHarmonyNg(name="Office", host="127.0.0.1", port=ng_port)
+    ng = FakeHarmonyNg(name="Office", host="127.0.0.1", port=ng_port, token=TOKEN)
     await stock.start()
     await ng.start()
     monkeypatch.setattr(ws_connector, "DEFAULT_HUB_PORT", ws_connector.DEFAULT_HUB_PORT)
@@ -640,20 +663,27 @@ async def test_the_server_end_to_end_with_a_harmony_ng_hub(tmp_path, monkeypatch
             "protocol": "WEBSOCKETS",
             "port": port,
             "ng_port": ng_port,
-            "hubs": [{"host": "127.0.0.1", "backend": "stock"}, {"host": "localhost", "name": "Office"}],
+            "hubs": [
+                {"host": "127.0.0.1", "backend": "stock"},
+                {"host": "localhost", "name": "Office", "token": TOKEN},
+            ],
         },
     )
     try:
         async with Client(server.mcp) as c:
-            await eventually(lambda: server.hubs().hubs[0].available and server.hubs().hubs[1].backend is not None)
+            await eventually(lambda: server.hubs().hubs[0].available and server.hubs().hubs[1].available)
             hubs = (await c.call_tool("harmony_get_status", {})).structured_content["hubs"]
             assert [(h["hub"], h["reachable"], h["backend"]) for h in hubs] == [
                 ("Living Room", True, "stock"),
-                ("Office", False, "harmony-ng"),
+                ("Office", True, "harmony-ng"),
             ]
-            r = await c.call_tool("harmony_start_activity", {"activity": "Watch Shield"})
+            r = await c.call_tool("harmony_start_activity", {"activity": "Watch Shield"})  # on both: ambiguous
+            assert r.is_error and "exists on Living Room, Office; pass hub" in r.content[0].text
+            r = await c.call_tool("harmony_start_activity", {"activity": "Living Room/Watch Shield"})
             assert r.structured_content["outcome"] == "done"
-        assert ng.requests == ["/health"] and stock.handshakes == 1
+            r = await c.call_tool("harmony_start_activity", {"activity": "Office/Watch TV"})
+            assert r.structured_content["outcome"] == "done" and ng.started == ["1"]
+        assert ng.requests[0] == "/health" and "/ws" in ng.requests and stock.handshakes == 1
     finally:
         await stock.stop()
         await ng.stop()
@@ -670,10 +700,14 @@ async def test_simulate_ng_adds_a_harmony_ng_hub(tmp_path, capsys):
     sim = asyncio.ensure_future(cli._cmd_simulate(args, ready))
     await asyncio.wait_for(ready.wait(), 5)
     try:
-        assert "Office       127.0.0.3" in capsys.readouterr().out
-        doc = json.loads((tmp_path / "config.json").read_text())
+        out = capsys.readouterr().out
+        assert "Office       127.0.0.3" in out
+        path = tmp_path / "config.json"
+        doc = json.loads(path.read_text())
+        token = doc["hubs"][1].pop("token")
         assert doc["hubs"] == [{"host": "127.0.0.1"}, {"host": "127.0.0.3", "name": "Office"}]
-        assert doc["ng_port"] == ng_port
+        assert doc["ng_port"] == ng_port and token.startswith("pat_") and len(token) == 36
+        assert path.stat().st_mode & 0o777 == 0o600 and token not in out
         assert (await REAL_PROBE("127.0.0.3", port=ng_port)).is_harmony_ng
         assert not (await REAL_PROBE("127.0.0.1", port=ng_port)).is_harmony_ng
     finally:

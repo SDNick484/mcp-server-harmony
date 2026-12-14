@@ -58,28 +58,82 @@ wrong room.
 
 ## Harmony-NG hubs
 
-[Harmony-NG](https://github.com/iranl/harmony-ng) is open firmware for the same hub. Its own API is on
-port 8089 with token authentication; it can also speak Logitech's protocol on 8088, through a shim that
-is **off by default and never authenticated** (with it on, anyone on your network can start activities
-and send any command, whatever Harmony-NG's own login says). This server doesn't use Harmony-NG's own
-API yet, and it won't use the shim unless you tell it to.
+[Harmony-NG](https://github.com/iranl/harmony-ng) is open firmware for the same hub. Its own API is HTTP
+and a WebSocket on port 8089, with token authentication; it can also speak Logitech's protocol on 8088,
+through a shim that is **off by default and never authenticated** (with it on, anyone on your network can
+start activities and send any command, whatever Harmony-NG's own login says). This server talks to a
+Harmony-NG hub through its own API, with a personal access token, and never through the shim unless you
+tell it to.
 
-So before it connects to a hub, the server asks it `GET http://<hub>:8089/health`. Only Harmony-NG's
+Before it connects to a hub, the server asks it `GET http://<hub>:8089/health`. Only Harmony-NG's
 answer (`"service": "hub_daemon"`) counts; stock firmware and [Melodious](https://github.com/schlambos/harmony-hub-control),
-which keeps Logitech's protocol, have nothing on 8089 and are used as before. A Harmony-NG hub:
+which keeps Logitech's protocol, have nothing on 8089 and are used through aioharmony as before. The
+backend each hub uses is `backend` in `harmony_get_status`:
 
-- is **never connected over 8088**. It shows in `harmony_get_status` with `reachable: false`,
-  `backend: "harmony-ng"`, its version as `firmware`, and a `problem` that says why and what you can do.
-  Every action on it is refused with that sentence. Your other hubs work as usual.
-- is noticed **while the server runs**: a hub is asked again after its connection drops, before each
-  retry, and before a reconnect is trusted (its commands wait the moment that takes). Converting a hub
-  to Harmony-NG needs no restart. Once a hub has answered as Harmony-NG it stays that way until the
-  server restarts, so a hub that reboots or times out can't slip back onto its shim.
+| Hub runs                      | `backend` in config.json | What the server uses                                                   |
+| ----------------------------- | ------------------------ | ---------------------------------------------------------------------- |
+| Stock firmware, or Melodious  | `auto` (default)         | Logitech's protocol on 8088 (aioharmony)                                |
+| Harmony-NG                    | `auto` or `harmony-ng`   | Harmony-NG's API on 8089 with the hub's `token`; nothing on 8088        |
+| Harmony-NG, shim on           | `stock`                  | The shim on 8088, **unauthenticated**, by your choice; never asks 8089  |
 
-To drive a Harmony-NG hub through its shim anyway, turn the shim on in Harmony-NG's settings and set
-`"backend": "stock"` for that hub in `config.json`: that is your choice of an unauthenticated port, and
-the server then never asks the hub about its firmware. Put the hub's personal access token in
-`"token"` now if you like; it is for Harmony-NG's own API, which this server doesn't use yet.
+A Harmony-NG hub without a token, or whose token the hub refuses (HTTP 401 or 403), shows as
+`reachable: false` with a `problem` that says how to fix it, and every action on it is refused with
+that sentence; the server doesn't retry a refused token until it restarts. A hub converted to
+Harmony-NG while the server runs is noticed after its connection drops (it reboots), with no restart;
+once a hub has answered as Harmony-NG it stays on its own API until the server restarts, so a hub
+that reboots or times out can't slip back onto its shim.
+
+### Creating a token
+
+Tokens exist only while the hub's authentication is on (Harmony-NG's docs/API.md, section 11). Until
+then every client on your network is an admin on port 8089, so turn it on anyway:
+
+1. In Harmony-NG's web UI (`http://<hub>:8089/`), System page, "User Accounts & Access Control": set an
+   admin name and password, tick "Require authentication", save.
+2. Ask the hub for a personal access token with role `user`, which is all this server needs (it reads
+   status, devices and activities, starts and powers off activities, and sends commands). From any
+   machine on your network (curl asks for the admin password):
+
+   ```sh
+   curl -u admin -H "Content-Type: application/json" \
+     -d '{"name": "mcp-server-harmony", "role": "user"}' http://<hub>:8089/api/auth/tokens
+   ```
+
+   The answer's `"token"` (`pat_` and 32 hex digits) is shown only this once.
+3. Put it in `config.json` for that hub (never on the command line or in the environment), keep the
+   file readable only by you, and restart the server:
+
+   ```json
+   { "host": "192.0.2.62", "name": "Office", "backend": "harmony-ng", "token": "pat_..." }
+   ```
+
+4. `mcp-server-harmony doctor` should show the hub with `firmware`, `token`, `api` and `catalog` OK.
+
+The token travels to the hub in plain HTTP (an `Authorization: Bearer` header, on the REST calls and
+the WebSocket upgrade), as Harmony-NG's API offers no TLS: anyone who can watch your LAN traffic can
+read it. That is the trust model of the LAN itself, the same one the stock hub's unauthenticated 8088
+already has; put the hubs on a network you trust. To revoke it, delete the token on the hub
+(`DELETE /api/auth/tokens?id=tok_...`, as the admin).
+
+### What works on a Harmony-NG hub
+
+Harmony-NG stores less than a Logitech hub about each activity: it names the activity's devices and its
+start and stop sequences, but not which device gets which button, nor what power and input each device
+should be on (the `fixit` a Logitech config has). So, tool by tool:
+
+| Tool | On a Harmony-NG hub |
+| ---- | ------------------- |
+| `harmony_get_status`, `harmony_list_activities`, `harmony_list_devices`, `harmony_get_history` | As on a stock hub; `firmware` is the Harmony-NG version |
+| `harmony_start_activity`, `harmony_power_off`, `harmony_set_sleep_timer` | As on a stock hub. `force` on a power off skips this server's busy guard only: Harmony-NG queues a power off behind a running start (`H-FORCE-OFF` was already contradicted on stock) |
+| `harmony_send_command`, `harmony_tune_channel` | With `device` only. Without it they would have to guess which device the running activity means, so they refuse and list the activity's devices |
+| `harmony_list_commands` | For a device; an activity has no buttons to list, so it refuses the same way |
+| `harmony_describe_activity` | Lists the activity's devices with power and input `unknown`, and no button groups |
+| `harmony_fix_device` | Refuses: nothing on the hub says what the activity expects of the device. Press the command yourself |
+| `check`, `export` (CLI) | Leave the hub alone: they speak only Logitech's protocol. `doctor` checks it on 8089 |
+
+Every safety rule applies the same way on both backends: the busy guard during a start or power off
+(from the hub's pushed `activity_state`), rate limits, the volume-up cap, dry run, the multi-hub
+rules, the sleep timer and history.
 
 ### Sleep timer
 
@@ -134,10 +188,11 @@ will use), and adds the hub to `~/.config/mcp-server-harmony/config.json` with i
 networks; `--host` always works.
 
 Before any of that, both ask the hub whether it runs [Harmony-NG](#harmony-ng-hubs), and leave one that
-does alone (`check` doesn't save it).
+does alone (`check` doesn't save it): add it to `config.json` with its token by hand.
 
 `doctor` shows each hub's backend (stock or Harmony-NG, and why), then checks TCP, provisioning, the
-websocket and the catalog for each stock hub, and warns about
+websocket and the catalog for each stock hub, and the token, the API on 8089 and the catalog for each
+Harmony-NG hub, and warns about
 activity names that more than one hub has. `doctor --dump DIR` saves a redacted copy of each
 hub's config for `tests/fixtures/recorded/`.
 
@@ -314,8 +369,8 @@ Per hub, also:
 
 | Key       | Default | What it does |
 | --------- | ------- | ------------ |
-| `backend` | `auto`  | `auto`: ask the hub whether it runs Harmony-NG (see [Harmony-NG hubs](#harmony-ng-hubs)) and leave it alone if so. `stock`: use Logitech's protocol on 8088 and never ask; on a Harmony-NG hub that is its **unauthenticated** shim, by your choice. `harmony-ng`: never use 8088 |
-| `token`   | *(none)* | A Harmony-NG personal access token (`pat_...`), for its own API. Only here: never on the command line or in the environment. Redacted in logs and shown nowhere |
+| `backend` | `auto`  | `auto`: ask the hub whether it runs Harmony-NG (see [Harmony-NG hubs](#harmony-ng-hubs)) and use its own API if so. `stock`: use Logitech's protocol on 8088 and never ask; on a Harmony-NG hub that is its **unauthenticated** shim, by your choice. `harmony-ng`: always Harmony-NG's API, never 8088 |
+| `token`   | *(none)* | A Harmony-NG personal access token (`pat_...`), for its own API ([Creating a token](#creating-a-token)). Only here: never on the command line or in the environment. Redacted in logs and shown nowhere |
 
 ```json
 { "host": "192.0.2.62", "name": "Office", "backend": "harmony-ng", "token": "pat_..." }
@@ -323,8 +378,8 @@ Per hub, also:
 
 A `config.json` holding a token should be readable by you only (`chmod 600`; the Alpine service's
 state directory already is). The server reports one that isn't, and `check` writes the file
-owner-only. A top-level `"ng_port"` moves the Harmony-NG probe off 8089; like `"port"`, only the
-simulator needs it.
+owner-only. A top-level `"ng_port"` moves the Harmony-NG probe and API off 8089; like `"port"`, only
+the simulator needs it.
 
 `name` is optional: without it, the hub's own name is used once it connects. Write your own to
 call a hub something else; `check` fills in missing names but never replaces one. A hub also
@@ -568,9 +623,12 @@ learns the flaw exists; this tool lets it say so. It is the pilot of a module sh
   connection task itself crashes, it's logged and restarted (also with backoff) instead of leaving the
   hub offline until the server restarts.
   An offline hub doesn't block the others, and shutdown is bounded per hub.
-- **No unauthenticated port by surprise.** A hub running Harmony-NG is not connected over 8088 (its
-  Logitech shim has no authentication) unless `config.json` says `"backend": "stock"` for it, and a
-  hub that once answered as Harmony-NG isn't sent back there by a later failed probe.
+- **No unauthenticated port by surprise.** A hub running Harmony-NG is driven through its own API with
+  its token, never over 8088 (its Logitech shim has no authentication) unless `config.json` says
+  `"backend": "stock"` for it, and a hub that once answered as Harmony-NG isn't sent back there by a
+  later failed probe. The token goes only in the `Authorization` header: no redirect is followed (it
+  would carry the header elsewhere), a refused token (401/403) is not retried, and it is never in a log
+  line, an error, `export` or a tool result.
 - **Logs are redacted**: IP addresses and MACs (unless `--no-redact`), and always secrets (JWTs,
   bearer tokens, keys, URL passwords, and Harmony-NG tokens: the configured one and anything shaped
   like one). They go to stderr; stdout is the MCP transport.
@@ -584,7 +642,9 @@ learns the flaw exists; this tool lets it say so. It is the pilot of a module sh
 | --------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | `No Harmony hub configured.`                              | Run `check --host <ip>` once per hub, or set `HARMONY_HOSTS` (in the client's config)         |
 | `Can't reach the Harmony hub 'Den' at ...`                | Offline, its IP changed, or TCP 8088 is blocked (a VLAN in between). Other hubs keep working |
-| `Office runs Harmony-NG <version>. ...`                    | The hub runs [Harmony-NG](#harmony-ng-hubs), which this server can't use yet. Turn on its Logitech shim and set `"backend": "stock"`, or wait for the native backend |
+| `Office runs Harmony-NG <version>. ... none ...`           | The hub runs [Harmony-NG](#harmony-ng-hubs) and `config.json` has no `token` for it: [create one](#creating-a-token) |
+| `Office runs Harmony-NG and refused this server's token`   | The token is mistyped, revoked, or its account is gone. Create a new one and restart the server |
+| `... runs Harmony-NG, whose activities don't say which device gets which button` | Name the device (`device=`): a Harmony-NG activity routes no buttons |
 | `... exists on Living Room, Den; pass hub to choose.`     | The name is on more than one hub: the model should ask which TV, or use a ref                |
 | `Den is busy starting ...`                                | An activity is mid-sequence. Wait until `harmony_get_status` shows `transition: null`; if it never clears, `harmony_power_off(force=true)` (the hub may still refuse a power off mid-start, "Activity in progress") |
 | `Rate limit: refusing to ...`                             | Many presses in a short time. Wait and retry if it was deliberate                            |
@@ -608,8 +668,9 @@ HARMONY_CONFIG_DIR=/tmp/hcfg mcp-server-harmony doctor
 ```
 
 (On macOS, add the second loopback address first: `sudo ifconfig lo0 alias 127.0.0.2`.)
-`simulate --ng` adds a Harmony-NG hub, Office, on 127.0.0.3 (its `/health` only), which the server
-shows and never connects to; on macOS alias 127.0.0.3 too.
+`simulate --ng` adds a Harmony-NG hub, Office, on 127.0.0.3 (`sim/fake_ng_hub.py`: its 8089 API and
+WebSocket, with authentication on and a made-up token that `--write-config` puts in `config.json`); on
+macOS alias 127.0.0.3 too.
 
 What the tests cover:
 
@@ -630,6 +691,8 @@ What the tests cover:
 | `test_fix_device.py`  | `harmony_fix_device`: each problem, every refusal, input matching (also on the recorded configs), dry run, the `fix_activity` prompt |
 | `test_feedback_tool.py` | `harmony_send_feedback`: off by default, the switch, scrubbing, repeats, a failed write          |
 | `test_firmware.py`    | The Harmony-NG probe against every answer (Melodious's included), `backend` and `token`, a hub converted while running, mixed hubs, `doctor`/`check`/`export`, the token never shown |
+| `test_ng_client.py`   | `NgApi` against the fake Harmony-NG hub over sockets: the catalog, auth (401, 403, no redirects), pushed state, presses as frames, reconnects |
+| `test_ng_contract.py` | Every tool through MCP on a Harmony-NG hub: dry run, the busy guard, rate limits, the sleep timer, history, the refusals, mixed hubs, the token never shown |
 
 ## Verification status
 
@@ -662,6 +725,13 @@ simulator only:
 | `H-COMMAND-NAMES`  | medium     | simulator-only |
 | `H-PRESS-UNTRACKED` | low       | simulator-only |
 | `H-NG-HEALTH`      | medium     | simulator-only |
+| `H-NG-AUTH`        | medium     | simulator-only |
+| `H-NG-INVENTORY`   | medium     | simulator-only |
+| `H-NG-STATE`       | medium     | simulator-only |
+| `H-NG-PROGRESS`    | low        | simulator-only |
+| `H-NG-START`       | medium     | simulator-only |
+| `H-NG-SEND`        | medium     | simulator-only |
+| `H-NG-CONFIG-PUSH` | medium     | simulator-only |
 
 "High" means aioharmony itself depends on it, and Home Assistant's Harmony integration runs on
 aioharmony. `test_assumptions.py` fails if this table and `assumptions.py` disagree.

@@ -6,8 +6,8 @@ first failure says what it means and what to try:
 
   1. config     - config.json parses; hosts are valid (Settings.problems)
      backend    - which firmware: an `auto` hub is asked whether it runs Harmony-NG (firmware.py). A
-                  Harmony-NG hub stops here, with a failed `firmware` check: nothing is sent to its 8088
-                  (its unauthenticated shim, if on), as the server wouldn't either
+                  Harmony-NG hub is checked on its own API instead (firmware, token, api, catalog) and
+                  nothing is sent to its 8088 (its unauthenticated shim, if on), as the server wouldn't either
   2. tcp        - something accepts a connection on the hub's port (H-PORT)
   3. provision  - the HTTP provisioning request returns activeRemoteId (H-PROVISION)
   4. connect    - aioharmony's full connect: websocket, config, name, state
@@ -40,8 +40,9 @@ from . import firmware
 from .assumptions import ASSUMPTIONS, contradicted, unverified
 from .catalog import Catalog
 from .config import HubSettings, Settings
-from .firmware import NG_PORT
+from .firmware import NG_PORT, Firmware
 from .logsafe import redact
+from .ng_client import NgApi, NgAuthError
 from .registry import doctor_summary
 
 # Keys whose values identify your Logitech account; dropped from dumps (and from `export`).
@@ -155,8 +156,9 @@ async def _provision(host: str, port: int, timeout: float) -> dict[str, Any]:
         return data
 
 
-async def _backend(hub: HubSettings, settings: Settings, report: HubReport) -> bool:
-    """Which firmware the hub runs. True: go on to the 8088 checks; False: a failed `firmware` check says why not."""
+async def _backend(hub: HubSettings, settings: Settings, timeout: float, report: HubReport) -> bool:
+    """Which firmware the hub runs. True: go on to the 8088 checks. False: it runs (or is set to) Harmony-NG, and
+    was checked on its own API instead (``_harmony_ng``), or a failed `firmware` check says why not."""
     if hub.backend == "stock":
         report.backend = "stock"
         report.backend_detail = '"backend": "stock" in config.json, so Harmony-NG is not asked for'
@@ -165,18 +167,77 @@ async def _backend(hub: HubSettings, settings: Settings, report: HubReport) -> b
     if fw.is_harmony_ng or hub.backend == "harmony-ng":
         report.backend = "harmony-ng"
         report.firmware_version = fw.version
-        if fw.is_harmony_ng:
-            detail = f"Harmony-NG {fw.version or '(version not reported)'}: {fw.detail}"
-        else:
-            detail = f'"backend": "harmony-ng" in config.json, but Harmony-NG didn\'t answer: {fw.detail}'
-        hint = firmware.not_supported(hub.name or hub.host, fw.version, last=fw, configured=hub.backend == "harmony-ng")
         if not fw.is_harmony_ng:
-            hint += " Is this the hub's address, and is Harmony-NG running on it? (ASSUMPTION H-NG-HEALTH)"
-        report.checks.append(Check("firmware", False, detail, hint))
+            detail = f'"backend": "harmony-ng" in config.json, but Harmony-NG didn\'t answer: {fw.detail}'
+            hint = "Is this the hub's address, and is Harmony-NG running on it? (ASSUMPTION H-NG-HEALTH)"
+            report.checks.append(Check("firmware", False, detail, hint))
+            return False
+        version = fw.version or "(version not reported)"
+        report.checks.append(Check("firmware", True, f"Harmony-NG {version}: {fw.detail}"))
+        await _harmony_ng(hub, settings, timeout, report, fw)
         return False
     report.backend = "stock"
     report.backend_detail = f"Logitech protocol on 8088; no Harmony-NG: {fw.detail}"
     return True
+
+
+async def _harmony_ng(hub: HubSettings, settings: Settings, timeout: float, report: HubReport, fw: Firmware) -> None:
+    """A Harmony-NG hub, the way the server reaches it: its own API on 8089 with the token (ng_client.py).
+
+    Steps: token (configured, then accepted), api (REST reads and the WebSocket), catalog. Nothing goes to
+    8088. ``--dump`` writes nothing for it: the captures are the Logitech protocol's.
+    """
+    name = hub.name or hub.host
+    if not hub.token:
+        hint = firmware.needs_token(name, fw.version, last=fw, configured=hub.backend == "harmony-ng")
+        report.checks.append(Check("token", False, "no token for this hub in config.json", hint))
+        return
+    api = NgApi(hub.host, token=hub.token, port=settings.ng_port or NG_PORT)
+    t0 = time.perf_counter()
+    try:
+        async with asyncio.timeout(timeout):
+            connected = await api.connect()
+    except NgAuthError as exc:
+        hint = firmware.token_refused(name, exc.status)
+        report.checks.append(Check("token", False, f"the hub refused the token (HTTP {exc.status})", hint))
+        return
+    except TimeoutError:
+        connected, api.last_error = False, f"no answer within {timeout:g} s"
+    finally:
+        await api.close()
+    if not connected:
+        report.checks.append(
+            Check(
+                "api",
+                False,
+                f"Harmony-NG's API on port {settings.ng_port or NG_PORT} didn't answer: {api.last_error}",
+                "It answered /health, so the hub is there: is its daemon busy or restarting? Try again in a minute; "
+                "re-run with -v for the client's log lines.",
+            )
+        )
+        return
+    report.checks.append(Check("token", True, "accepted"))
+    report.name = hub.name or api.name
+    catalog = api.catalog
+    report.activities = [a.name for a in catalog.activities]
+    report.devices = [d.name for d in catalog.devices]
+    current = catalog.activity_by_id(api.current_activity[0])
+    report.checks.append(
+        Check(
+            "api",
+            True,
+            f"REST and WebSocket up in {(time.perf_counter() - t0) * 1000:.0f} ms; Harmony-NG {api.fw_version}; "
+            f"running: {current.name if current else 'nothing (off)'}",
+        )
+    )
+    report.checks.append(
+        Check(
+            "catalog",
+            bool(catalog.activities),
+            f"{len(report.activities)} activities, {len(report.devices)} devices",
+            "" if catalog.activities else "The hub has no activities; set some up in Harmony-NG's web UI or app.",
+        )
+    )
 
 
 async def check_hub(hub: HubSettings, settings: Settings, timeout: float, dump_dir: Path | None) -> HubReport:
@@ -184,7 +245,7 @@ async def check_hub(hub: HubSettings, settings: Settings, timeout: float, dump_d
     report = HubReport(hub.host, hub.name)
 
     # Firmware first: a Harmony-NG hub isn't contacted on 8088 at all.
-    if not await _backend(hub, settings, report):
+    if not await _backend(hub, settings, timeout, report):
         return report
 
     # 2. TCP

@@ -1,0 +1,391 @@
+{
+ "_comment": "Hand-built in the shape of Harmony-NG's GET /api/inventory (devices) and GET /api/activities (activities), docs/API.md 3.1 and 4.1 at tag v4.0.0. NOT recorded from a hub; see assumption H-NG-INVENTORY. Every keyCode and raw is a placeholder, not an IR code: the client never reads them. Watch Shield and Listen to Music share their names with the stock fixtures on purpose (multi-hub ambiguity). Replace with a real hub's answers once one is converted (HARDWARE_VALIDATION step 15).",
+ "hub": {
+  "hub_name": "Office",
+  "hub_id": "20140101120000-000001"
+ },
+ "devices": [
+  {
+   "id": "3",
+   "name": "Office TV",
+   "manufacturer": "LG",
+   "model": "OLED55C1",
+   "type": "Television",
+   "controlPort": 7,
+   "interDeviceDelay": 500,
+   "interKeyDelay": 100,
+   "holdInterKeyDelay": 200,
+   "defaultInterDeviceDelay": 500,
+   "powerOnDelay": 1500,
+   "isPowerAlwaysOn": false,
+   "powerOnSequence": [],
+   "powerOffSequence": [],
+   "commands": [
+    {
+     "name": "PowerOn",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "PowerOff",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "InputHdmi1",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "InputHdmi2",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "VolumeUp",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "VolumeDown",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "Mute",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "0",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "1",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "2",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "3",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "4",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "5",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "6",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "7",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "8",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "9",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "-",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "OK",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "ChannelUp",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "ChannelDown",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    }
+   ]
+  },
+  {
+   "id": "4",
+   "name": "Office Shield",
+   "manufacturer": "NVIDIA",
+   "model": "Shield TV",
+   "type": "BT",
+   "btAutoReconnect": true,
+   "interDeviceDelay": 500,
+   "interKeyDelay": 100,
+   "holdInterKeyDelay": 200,
+   "defaultInterDeviceDelay": 500,
+   "powerOnDelay": 0,
+   "isPowerAlwaysOn": true,
+   "powerOnSequence": [],
+   "powerOffSequence": [],
+   "commands": [
+    {
+     "name": "Play",
+     "keyCode": "HID:0",
+     "raw": "HID:0"
+    },
+    {
+     "name": "Pause",
+     "keyCode": "HID:0",
+     "raw": "HID:0"
+    },
+    {
+     "name": "Home",
+     "keyCode": "HID:0",
+     "raw": "HID:0"
+    },
+    {
+     "name": "Back",
+     "keyCode": "HID:0",
+     "raw": "HID:0"
+    },
+    {
+     "name": "DirectionUp",
+     "keyCode": "HID:0",
+     "raw": "HID:0"
+    },
+    {
+     "name": "DirectionDown",
+     "keyCode": "HID:0",
+     "raw": "HID:0"
+    },
+    {
+     "name": "DirectionLeft",
+     "keyCode": "HID:0",
+     "raw": "HID:0"
+    },
+    {
+     "name": "DirectionRight",
+     "keyCode": "HID:0",
+     "raw": "HID:0"
+    },
+    {
+     "name": "Select",
+     "keyCode": "HID:0",
+     "raw": "HID:0"
+    }
+   ]
+  },
+  {
+   "id": "5",
+   "name": "Office Sound Bar",
+   "manufacturer": "Polk",
+   "model": "Signa S2",
+   "type": "Amplifier",
+   "controlPort": 7,
+   "interDeviceDelay": 500,
+   "interKeyDelay": 100,
+   "holdInterKeyDelay": 200,
+   "defaultInterDeviceDelay": 500,
+   "powerOnDelay": 1000,
+   "isPowerAlwaysOn": false,
+   "powerOnSequence": [],
+   "powerOffSequence": [],
+   "commands": [
+    {
+     "name": "PowerToggle",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "VolumeUp",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "VolumeDown",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "Mute",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    },
+    {
+     "name": "InputOptical",
+     "keyCode": "0000 006d 0000 0000",
+     "raw": "0000 006d 0000 0000",
+     "repeats": 3
+    }
+   ]
+  }
+ ],
+ "activities": [
+  {
+   "id": "1",
+   "name": "Watch TV",
+   "type": "Custom",
+   "icon": "tv.png",
+   "order": 1,
+   "deviceIds": [
+    "3",
+    "5"
+   ],
+   "startSequence": [
+    {
+     "type": "Command",
+     "deviceId": "3",
+     "command": "PowerOn"
+    },
+    {
+     "type": "Command",
+     "deviceId": "5",
+     "command": "PowerToggle"
+    },
+    {
+     "type": "Delay",
+     "delay": 1500
+    },
+    {
+     "type": "Command",
+     "deviceId": "3",
+     "command": "InputHdmi1"
+    },
+    {
+     "type": "Switched"
+    }
+   ],
+   "stopSequence": [
+    {
+     "type": "Command",
+     "deviceId": "3",
+     "command": "PowerOff"
+    },
+    {
+     "type": "Command",
+     "deviceId": "5",
+     "command": "PowerToggle"
+    }
+   ]
+  },
+  {
+   "id": "2",
+   "name": "Watch Shield",
+   "type": "Custom",
+   "icon": "Default",
+   "order": 2,
+   "deviceIds": [
+    "3",
+    "4",
+    "5"
+   ],
+   "startSequence": [
+    {
+     "type": "Command",
+     "deviceId": "3",
+     "command": "PowerOn"
+    },
+    {
+     "type": "Command",
+     "deviceId": "5",
+     "command": "PowerToggle"
+    },
+    {
+     "type": "Command",
+     "deviceId": "3",
+     "command": "InputHdmi2"
+    },
+    {
+     "type": "Switched"
+    },
+    {
+     "type": "Command",
+     "deviceId": "4",
+     "command": "Home"
+    }
+   ],
+   "stopSequence": [
+    {
+     "type": "Command",
+     "deviceId": "3",
+     "command": "PowerOff"
+    },
+    {
+     "type": "Command",
+     "deviceId": "5",
+     "command": "PowerToggle"
+    }
+   ]
+  },
+  {
+   "id": "3",
+   "name": "Listen to Music",
+   "type": "Custom",
+   "icon": "Default",
+   "order": 3,
+   "deviceIds": [
+    "5"
+   ],
+   "startSequence": [
+    {
+     "type": "Command",
+     "deviceId": "5",
+     "command": "PowerToggle"
+    },
+    {
+     "type": "Command",
+     "deviceId": "5",
+     "command": "InputOptical"
+    }
+   ],
+   "stopSequence": [
+    {
+     "type": "Command",
+     "deviceId": "5",
+     "command": "PowerToggle"
+    }
+   ]
+  }
+ ]
+}
