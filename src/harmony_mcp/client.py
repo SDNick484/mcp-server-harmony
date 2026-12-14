@@ -13,6 +13,13 @@ library raises that we don't expect), it's logged and restarted with backoff
 rather than leaving the hub offline until the server restarts. After the first
 connect, aioharmony reconnects on its own and tells us through the
 connect/disconnect callbacks.
+
+Before any of that, the hub's firmware decides whether 8088 is used at all
+(firmware.py). A hub set to (or found running) Harmony-NG is never connected
+over 8088: it is held unavailable, with a ``problem`` that says why, until the
+native backend exists. An ``auto`` hub is asked at startup, before every
+connection retry, after a drop and before a reconnect is trusted, so a hub
+converted while the server runs is noticed without a restart.
 """
 
 from __future__ import annotations
@@ -22,7 +29,7 @@ import contextlib
 import logging
 import math
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -33,8 +40,10 @@ from aioharmony.harmonyapi import HarmonyAPI
 from mcp.server.mcpserver.exceptions import ToolError
 from typing_extensions import TypedDict
 
+from . import firmware
 from .catalog import POWER_OFF_ID, Activity, Catalog, Command, norm
 from .config import HubSettings, Protocol
+from .firmware import NG_PORT, Firmware
 from .history import History, Source
 from .limits import (
     ACTIVITY_CAPACITY,
@@ -97,6 +106,12 @@ class Status(TypedDict):
     hub: str
     host: str
     reachable: bool
+    # "stock": Logitech's protocol on 8088 (stock firmware, Melodious, or Harmony-NG's shim by choice);
+    # "harmony-ng": Harmony-NG's own API, which this server can't use yet (see problem). Null until known.
+    backend: Literal["stock", "harmony-ng"] | None
+    # Null when nothing is wrong that this server knows of beyond reachable; otherwise why the hub can't be
+    # used, in a sentence for the user (a Harmony-NG hub, until the native backend exists).
+    problem: str | None
     firmware: str | None
     power: Literal["on", "off"] | None
     current_activity: ActivityRef | None
@@ -131,6 +146,8 @@ class Outcome:
 
 # Builds the library's API object. Normally HarmonyAPI itself; tests pass a fake.
 ApiFactory = Callable[..., Any]
+# Asks a hub which firmware it runs: firmware.probe's signature, (host, *, port) -> Firmware.
+Prober = Callable[..., Awaitable[Firmware]]
 
 
 class HubClient:
@@ -170,6 +187,10 @@ class HubClient:
     sleep_unit = 60.0
     sleep_retry_window = 300.0
     sleep_retry_delay = 15.0
+    # Firmware probes (firmware.py) while an `auto` hub is down: the first wait, doubled up to 60 s. And how
+    # often a Harmony-NG hub is asked again, for its version, once it answered.
+    probe_retry = 1.0
+    ng_recheck = 300.0
 
     def __init__(
         self,
@@ -180,6 +201,8 @@ class HubClient:
         dry_run: bool = False,
         history: History | None = None,
         volume_up_limit: int = VOLUME_UP_LIMIT,
+        probe: Prober | None = None,
+        ng_port: int | None = None,
     ) -> None:
         self.hub = hub
         self.protocol = protocol
@@ -220,6 +243,21 @@ class HubClient:
         # >0 while state is being re-read (after a reconnect, or by ping): a change found then happened
         # at an unknown time, so its record says it was noticed late.
         self._noticing = 0
+        # Firmware (firmware.py). None: firmware.probe, looked up at call time. The latest probe; the last
+        # Harmony-NG version the hub reported; and whether it was ever seen running Harmony-NG. That last one
+        # never goes back for an `auto` hub: a probe that fails later (a reboot, a timeout) must not send us
+        # to 8088, where Harmony-NG may have its unauthenticated shim on. Reverting a hub takes a restart.
+        self._probe = probe
+        self.ng_port = ng_port or NG_PORT
+        self.firmware: Firmware | None = None
+        self.ng_version: str | None = None
+        self._seen_ng = False
+        # True from an `auto` hub's reconnect until its firmware is checked: commands wait (see _require).
+        self._confirming = False
+        self._watch_task: asyncio.Task[None] | None = None
+        self._wake = asyncio.Event()
+        # The hub's own name from its last connection, kept for when the connection is gone.
+        self._live_name: str | None = None
 
     # --- lifecycle -----------------------------------------------------------
     @property
@@ -235,13 +273,13 @@ class HubClient:
         """
         if self.hub.name:
             return self.hub.name
-        live = self._api.name if self._api is not None else None
+        live = self._api.name if self._api is not None else self._live_name
         return live if isinstance(live, str) and live else self.host
 
     def answers_to(self, wanted: str) -> bool:
         """True if `wanted` names this hub: configured name, the hub's own name, or its address."""
         key = norm(wanted)
-        live = self._api.name if self._api is not None else None
+        live = self._api.name if self._api is not None else self._live_name
         candidates = [self.hub.name, live if isinstance(live, str) else None, self.host]
         return any(c and norm(c) == key for c in candidates) or wanted.strip() == self.host
 
@@ -258,6 +296,7 @@ class HubClient:
         await asyncio.gather(
             stop_task(timer.task if timer else None, self.stop_timeout, f"{self.name}'s sleep timer"),
             stop_task(self._resync_task, self.stop_timeout, f"{self.name}'s state refresh"),
+            stop_task(self._watch_task, self.stop_timeout, f"{self.name}'s firmware check"),
             stop_task(self._task, self.stop_timeout, f"{self.name}'s connection"),
         )
         if self._api is not None:
@@ -290,7 +329,95 @@ class HubClient:
                 delay = min(delay * 2, 60.0)
                 self.reconnect_count += 1
 
+    # --- firmware (firmware.py) ------------------------------------------------
+    @property
+    def backend(self) -> Literal["stock", "harmony-ng"] | None:
+        """The backend in use: set in config.json, else found by probing. None while an `auto` hub is unasked."""
+        if self.hub.backend != "auto":
+            return self.hub.backend
+        if self._seen_ng:
+            return "harmony-ng"
+        return "stock" if self.firmware is not None else None
+
+    @property
+    def problem(self) -> str | None:
+        """Why this hub can't be used, when the reason is ours to know (not "unreachable"). The refusal."""
+        if self.backend != "harmony-ng":
+            return None
+        return firmware.not_supported(
+            self.name, self.ng_version, last=self.firmware, configured=self.hub.backend == "harmony-ng"
+        )
+
+    async def _probe_firmware(self) -> Firmware:
+        """Ask the hub once (ASSUMPTION H-NG-HEALTH) and remember the answer."""
+        fw = await (self._probe or firmware.probe)(self.host, port=self.ng_port)
+        first = self.firmware is None
+        self.firmware = fw
+        if fw.is_harmony_ng:
+            self.ng_version = fw.version
+            if self.hub.backend == "auto" and not self._seen_ng:
+                self._seen_ng = True
+                log.warning("%s: %s", self.name, self.problem)
+        elif first and self.hub.backend == "auto":
+            log.info("%s: Logitech protocol on 8088 (no Harmony-NG: %s)", self.name, fw.detail)
+        return fw
+
+    async def _detect(self) -> Literal["stock", "harmony-ng"]:
+        """The backend to use now. Probes only an `auto` hub not yet seen running Harmony-NG."""
+        if self.hub.backend == "auto" and not self._seen_ng:
+            await self._probe_firmware()
+        elif self.hub.backend == "harmony-ng" and self.firmware is None:
+            await self._probe_firmware()  # only for the version and the problem's wording; it decides nothing
+        return self.backend or "stock"
+
+    async def _hold_harmony_ng(self) -> None:
+        """A Harmony-NG hub, until the native backend exists: never connected, asked now and then for its version.
+
+        This is the seam the native backend replaces: it would connect to 8089 here, with the hub's token.
+        """
+        self.available = False
+        self.tried.set()
+        if self.hub.backend == "harmony-ng":
+            log.warning("%s: %s", self.name, self.problem)
+        delay = self.probe_retry
+        while True:
+            await asyncio.sleep(delay)
+            fw = await self._probe_firmware()
+            delay = self.ng_recheck if fw.is_harmony_ng else min(delay * 2, 60.0)
+
+    async def _switch_to_harmony_ng(self) -> None:
+        """An `auto` hub that was on 8088 now runs Harmony-NG: close the 8088 connection and hold it."""
+        api, self._api = self._api, None
+        self.available = False
+        self._confirming = False
+        self.starting_id = None
+        if api is not None:
+            # aioharmony would otherwise keep reconnecting to 8088 on its own, and find the shim if it is on.
+            with contextlib.suppress(Exception):
+                await api.close()
+        self._task = asyncio.create_task(self._hold_harmony_ng(), name="harmony-ng-hold")
+
+    async def _watch_while_down(self) -> None:
+        """After a drop: while aioharmony retries 8088 on its own, ask whether the hub now runs Harmony-NG.
+
+        A drop is when a hub gets converted (it reboots into the new firmware), and with the shim off
+        aioharmony would retry 8088 forever, showing it as merely unreachable.
+        """
+        delay = self.probe_retry
+        while not self.available and self._api is not None:
+            if await self._detect() == "harmony-ng":
+                await self._switch_to_harmony_ng()
+                return
+            self._wake.clear()
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(delay):
+                    await self._wake.wait()  # _on_connect wakes it: aioharmony is back
+            delay = min(delay * 2, 60.0)
+
     async def _connect(self) -> None:
+        if await self._detect() == "harmony-ng":
+            await self._hold_harmony_ng()
+            return
         callbacks = ClientCallbackType(
             connect=self._on_connect,
             disconnect=self._on_disconnect,
@@ -300,15 +427,19 @@ class HubClient:
         )
         api = self._api_factory(ip_address=self.host, protocol=self.protocol, callbacks=callbacks)
         try:
-            await self._establish(api)
+            connected = await self._establish(api)
         except Exception:
             # The supervisor will build a fresh API. Close this one first, or a half-set-up connection
             # (aioharmony's own reconnect loop included) would live on beside the new one, and both would
             # fire our callbacks.
             await self._discard(api)
             raise
+        if not connected:  # the hub turned out to run Harmony-NG while we were retrying
+            await self._discard(api)
+            await self._hold_harmony_ng()
 
-    async def _establish(self, api: Any) -> None:
+    async def _establish(self, api: Any) -> bool:
+        """Connect over 8088, retrying with backoff. False: an `auto` hub was found running Harmony-NG instead."""
         delay = self.retry_delay
         while True:
             try:
@@ -319,6 +450,9 @@ class HubClient:
                 reason = str(exc) or type(exc).__name__
             log.info("Harmony hub %s unreachable (%s); retrying in %.0fs", self.name, reason, delay)
             self.tried.set()
+            # Unreachable on 8088 may mean converted: ask before every retry (a stock hub refuses at once).
+            if await self._detect() == "harmony-ng":
+                return False
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60.0)
 
@@ -329,6 +463,7 @@ class HubClient:
         self._set_activity(api.current_activity[0], late=True)
         self.available = True
         self.last_connected_at = time.monotonic()
+        self._live_name = api.name if isinstance(api.name, str) else None
         self.tried.set()
         log.info(
             "Connected to %s at %s: %d activities, %d devices",
@@ -337,10 +472,12 @@ class HubClient:
             len(self.catalog.activities),
             len(self.catalog.devices),
         )
+        return True
 
     async def _discard(self, api: Any) -> None:
         if self._api is api:
             self._api = None
+            self._confirming = False
         # _on_connect may already have marked us available during connect().
         self.available = False
         with contextlib.suppress(Exception):
@@ -375,8 +512,12 @@ class HubClient:
         reconnected = self._api is not None and not self.available
         self.available = True
         self.last_connected_at = time.monotonic()
+        self._wake.set()
         if reconnected:
             self.reconnect_count += 1
+            # The hub came back on 8088, but it may have come back as Harmony-NG with its shim on. Until
+            # _resync has asked, commands wait (_require), so nothing is sent through a shim nobody chose.
+            self._confirming = self.hub.backend == "auto"
         if reconnected and (self._resync_task is None or self._resync_task.done()):
             self._resync_task = asyncio.ensure_future(self._resync())
 
@@ -394,6 +535,13 @@ class HubClient:
         test_contract.py::test_recovers_from_a_malformed_frame pins it, so an
         aioharmony upgrade that moves it fails loudly instead of silently.
         """
+        if self._confirming:
+            try:
+                if await self._detect() == "harmony-ng":
+                    await self._switch_to_harmony_ng()
+                    return
+            finally:
+                self._confirming = False
         inner = getattr(self._api, "_harmony_client", None)
         if inner is None:
             return
@@ -411,6 +559,13 @@ class HubClient:
 
     def _on_disconnect(self, _ip: object) -> None:
         self.available = False
+        if (
+            self.hub.backend == "auto"
+            and not self._seen_ng
+            and self._api is not None
+            and (self._watch_task is None or self._watch_task.done())
+        ):
+            self._watch_task = spawn_task(self._watch_while_down(), name="harmony-firmware-watch")
 
     def _on_activity_starting(self, activity: tuple[int | None, str | None]) -> None:
         self.starting_id = activity[0]
@@ -455,6 +610,12 @@ class HubClient:
 
     # --- commands ------------------------------------------------------------
     def _require(self) -> Any:
+        if (problem := self.problem) is not None:
+            raise HarmonyError(problem)
+        if self._confirming:
+            raise HarmonyError(
+                f"{self.name} just reconnected and its firmware is being checked; try again in a moment."
+            )
         if self._api is None or not self.available:
             raise HarmonyError(
                 f"Can't reach the Harmony hub {self.name!r} at {self.host}. It may be offline or its IP may have "
@@ -784,7 +945,13 @@ class HubClient:
             "hub": self.name,
             "host": mask_ip(self.host),
             "reachable": self.available,
-            "firmware": api.fw_version if api is not None else None,
+            "backend": self.backend,
+            "problem": self.problem,
+            "firmware": self.ng_version
+            if self.backend == "harmony-ng"
+            else api.fw_version
+            if api is not None
+            else None,
             "power": power,
             "current_activity": self._ref(self.activity_id),
             "transition": (

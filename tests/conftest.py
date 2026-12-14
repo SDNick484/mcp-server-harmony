@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from aioharmony.const import ClientCallbackType, SendCommandDevice, SendCommandResponse
 
+from harmony_mcp import firmware
 from harmony_mcp.client import HubClient
 from harmony_mcp.config import Settings, load_settings
 from harmony_mcp.hubs import HubRegistry
@@ -125,6 +126,21 @@ class FakeHarmonyAPI:
 
     def presses(self) -> list[tuple[int, str]]:
         return [(c.device, c.command) for c in self.sent if isinstance(c, SendCommandDevice)]
+
+
+async def no_harmony_ng(host: str, *, port: int = firmware.NG_PORT, timeout: float = 0) -> firmware.Firmware:
+    """What a stock hub answers the firmware probe: nothing on 8089."""
+    return firmware.Firmware("stock", detail=f"nothing answered on port {port} (connection refused)")
+
+
+@pytest.fixture(autouse=True)
+def stock_firmware(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every hub is stock unless a test says otherwise, and no test probes a real address by accident.
+
+    The real probe would send GET /health to 192.0.2.x (which hangs until its timeout) or to 127.0.0.1:8089
+    (whatever this machine runs there). test_firmware.py takes the real one before this replaces it.
+    """
+    monkeypatch.setattr(firmware, "probe", no_harmony_ng)
 
 
 @pytest.fixture(autouse=True)

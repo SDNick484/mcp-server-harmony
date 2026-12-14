@@ -31,7 +31,7 @@ from aioharmony.harmonyapi import HarmonyAPI
 
 from .catalog import Activity, Command, Device
 from .channels import favorite
-from .client import ApiFactory, HarmonyError, HubClient
+from .client import ApiFactory, HarmonyError, HubClient, Prober
 from .config import Settings, config_dir
 from .history import HISTORY_FILE, History
 
@@ -63,7 +63,11 @@ class HubRegistry:
     startup_grace = 5.0
 
     def __init__(
-        self, settings: Settings, api_factory: ApiFactory = HarmonyAPI, history: History | None = None
+        self,
+        settings: Settings,
+        api_factory: ApiFactory = HarmonyAPI,
+        history: History | None = None,
+        probe: Prober | None = None,
     ) -> None:
         self.settings = settings
         # One record for every hub (history.py). Tests pass their own, with a fake clock and a temp file.
@@ -81,6 +85,8 @@ class HubRegistry:
                 dry_run=settings.dry_run,
                 history=self.history,
                 volume_up_limit=settings.volume_up_limit,
+                probe=probe,  # None: firmware.probe (the firmware check before 8088 is used; firmware.py)
+                ng_port=settings.ng_port,
             )
             for h in settings.hubs
         ]
@@ -153,8 +159,12 @@ class HubRegistry:
         return match[:1]
 
     def _offline_note(self, pool: list[HubClient]) -> str:
-        offline = [h.name for h in pool if not h.available]
-        return f" ({_list(offline)} not connected, so its names are unknown.)" if offline else ""
+        ng = [h.name for h in pool if h.backend == "harmony-ng"]
+        offline = [h.name for h in pool if not h.available and h.backend != "harmony-ng"]
+        note = f" ({_list(offline)} not connected, so its names are unknown.)" if offline else ""
+        if ng:
+            note += f" ({_list(ng)} runs Harmony-NG, which this server can't use yet; see harmony_get_status.)"
+        return note
 
     def _one(
         self,
