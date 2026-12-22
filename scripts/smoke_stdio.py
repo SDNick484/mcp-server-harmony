@@ -5,7 +5,7 @@ Usage: python scripts/smoke_stdio.py --expect-version 0.3.0 --call <status tool>
 This is what Claude Desktop does on first launch: spawn the command, send initialize, then
 notifications/initialized and tools/list, then (here) one read-only tool call. It needs no device: run it
 with an empty config directory and the status tool still answers. CI runs it against the built wheel on
-Linux, macOS and Windows, so a packaging or platform problem shows up before a release instead of after.
+Linux and Windows, so a packaging or platform problem shows up before a release instead of after.
 
 Standard library only, so it runs with any Python and never imports the package it is testing. It fails
 on anything other than JSON-RPC on stdout (the server must log to stderr only), a version mismatch, an

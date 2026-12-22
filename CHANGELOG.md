@@ -10,6 +10,7 @@
 
 ### Changed
 
+- CI's `wheel-smoke` job no longer runs on macOS: its hosted runners are so often unavailable that the job sits queued and holds up the PR. It now runs on Linux and Windows only.
 - The Alpine service starts the server with `python -m harmony_mcp` from the venv beside `run.sh`, and its init script uses `/opt/mcp-server-harmony/current` when it exists (release mode). A plain `install.sh` install behaves as before.
 - Every tool now has an authorization tier (`read`, `power-off`, `everyday` or `costly`; synced `remote.py`, shared `@tier`). None is costly, so no tool asks for confirmation. `harmony_power_off` is `power-off`, and so is `harmony_set_sleep_timer` when it sets a timer (cancelling is `everyday`); `harmony_send_command` is `everyday` because it can press any button, power-on included. The volume-up cap is separate from tiers.
 - **Behaviour change:** a Cloudflare Access service token now gets 403 unless its client ID is in `MCP_ALLOWED_SERVICE_TOKENS`, and automated callers get only `MCP_AUTOMATION_TIERS` (default `read,power-off`). People are unaffected.
