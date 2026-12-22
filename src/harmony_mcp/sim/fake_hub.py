@@ -20,8 +20,9 @@ The protocol, as aioharmony uses it (port 8088, ASSUMPTION H-PORT):
                  {"type", "data"} notifications (ASSUMPTION H-FRAMES)
 
 Faults (``FakeHub.faults``) make it misbehave on purpose: unreachable,
-provisioning errors, a refused handshake, slow or malformed replies, dropped
-connections, refused or never-finishing activities, rejected presses.
+provisioning errors, a refused handshake, a hub that accepts the connection and
+never answers, slow or malformed replies, dropped connections, refused or
+never-finishing activities, rejected presses.
 
 Run two of these with `mcp-server-harmony simulate`.
 """
@@ -81,6 +82,10 @@ class Faults:
 
     provisioning: str = "ok"  # "ok" | "error" (HTTP 500) | "no_remote_id" | "garbage"
     handshake_status: int | None = None  # refuse the websocket upgrade with this HTTP status
+    # Accept the TCP connection and the request, then send nothing back, like a hub partway through a reboot or a
+    # firmware change: "provisioning" (the POST gets no reply) or "handshake" (the websocket upgrade gets none).
+    # Each stalled request is counted in FakeHub.stalled; it is released when the hub stops.
+    no_answer: str | None = None
     reply_delay: float = 0.0  # seconds before each websocket reply
     refuse_activity: str | None = None  # runactivity is answered with an error code and this msg
     never_finish: bool = False  # progress frames, but no final code 200
@@ -124,6 +129,8 @@ class FakeHub:
         self.presses: list[Press] = []
         self.started: list[int] = []  # activity ids whose start sequence began
         self.handshakes = 0
+        self.stalled = 0  # requests held open by the `no_answer` fault, over the hub's life
+        self._release = asyncio.Event()  # set by stop(): lets a stalled request go
         self._sockets: set[web.WebSocketResponse] = set()
         self._tasks: set[asyncio.Task[None]] = set()
         self._runner: web.AppRunner | None = None
@@ -145,6 +152,7 @@ class FakeHub:
         return self.host, self.port
 
     async def stop(self) -> None:
+        self._release.set()
         for t in list(self._tasks):
             t.cancel()
         await self.drop_connections()
@@ -186,6 +194,8 @@ class FakeHub:
             return web.json_response({"code": 400, "msg": "bad json"}, status=400)
         cmd = str(body.get("cmd", ""))
         self.received.append(cmd)
+        if self.faults.no_answer == "provisioning":
+            await self._stall()
         if cmd != CMD_PROVISION:
             return web.json_response({"cmd": cmd, "code": 404, "msg": "unknown command"})
         fault = self.faults.provisioning
@@ -205,7 +215,17 @@ class FakeHub:
         return web.json_response({"cmd": cmd, "code": 200, "msg": "OK", "data": data})
 
     # --- websocket -----------------------------------------------------------------
+    async def _stall(self) -> None:
+        """Hold a request open without answering until the hub stops (the `no_answer` fault).
+
+        The client gives up and closes its end long before this returns; the answer, if any, goes nowhere.
+        """
+        self.stalled += 1
+        await self._release.wait()
+
     async def _websocket(self, request: web.Request) -> web.StreamResponse:
+        if self.faults.no_answer == "handshake":
+            await self._stall()
         if self.faults.handshake_status is not None:
             return web.Response(status=self.faults.handshake_status, text="refused by fake hub")
         if request.query.get("hubId") != str(self.remote_id):
