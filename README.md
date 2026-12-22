@@ -125,8 +125,8 @@ should be on (the `fixit` a Logitech config has). So, tool by tool:
 | ---- | ------------------- |
 | `harmony_get_status`, `harmony_list_activities`, `harmony_list_devices`, `harmony_get_history` | As on a stock hub; `firmware` is the Harmony-NG version |
 | `harmony_start_activity`, `harmony_power_off`, `harmony_set_sleep_timer` | As on a stock hub. `force` on a power off skips this server's busy guard only: Harmony-NG queues a power off behind a running start (`H-FORCE-OFF` was already contradicted on stock) |
-| `harmony_send_command`, `harmony_tune_channel` | With `device` only. Without it they would have to guess which device the running activity means, so they refuse and list the activity's devices |
-| `harmony_list_commands` | For a device; an activity has no buttons to list, so it refuses the same way |
+| `harmony_send_command`, `harmony_tune_channel` | With `device`, as on a stock hub. Without it, through the hub's own key map for the running activity ([below](#through-the-running-activity-on-harmony-ng)), when its firmware lists the `activity_keys` capability (Harmony-NG 4.0.0 and later); taps only. On older firmware they refuse, list the activity's devices, and say which firmware can do it |
+| `harmony_list_commands` | For a device; for the running activity, the keys of the hub's key map, each with device `resolved by the hub when pressed`. Another activity has no buttons to list, so it refuses |
 | `harmony_describe_activity` | Lists the activity's devices with power and input `unknown`, and no button groups |
 | `harmony_fix_device` | Refuses: nothing on the hub says what the activity expects of the device. Press the command yourself |
 | `check`, `export` (CLI) | Leave the hub alone: they speak only Logitech's protocol. `doctor` checks it on 8089 |
@@ -134,6 +134,36 @@ should be on (the `fixit` a Logitech config has). So, tool by tool:
 Every safety rule applies the same way on both backends: the busy guard during a start or power off
 (from the hub's pushed `activity_state`), rate limits, the volume-up cap, dry run, the multi-hub
 rules, the sleep timer and history.
+
+#### Through the running activity on Harmony-NG
+
+A Harmony-NG activity doesn't say which device gets which button, but the hub can look a key up the way
+its remote does: in a remote slot's key map, for the running activity (Harmony-NG's docs/API.md 4.12,
+open to a `user` token). So `harmony_send_command("VolumeUp")` without a device reads the keys the map
+runs now (`GET /api/activity-keys`), resolves the name against them (the exact name, then the same
+loose match as everywhere else), and asks the hub to tap it (the WebSocket's `activity_key`). The hub
+picks the device and says which, and the result says it too. Which slot is the hub's `remote_slot` in
+`config.json` (default 1). This server never reads the key maps themselves, which are admin-only.
+None of this has been tried on a Harmony-NG hub yet (`H-NG-ACTIVITY-KEYS`, HARDWARE_VALIDATION step 15.10).
+
+A key in a map can be bound to more than a device command: an activity start or stop, Help, the hub's own
+sleep timer, or a layer that sends other keys elsewhere. Only the hub's answer says which, so:
+
+- The result says plainly what the hub did ("Red is bound to an activity start ...: Office switched from
+  Watch TV to Watch Shield"). The first key that isn't a device command ends the call: the presses after
+  it are not sent, and the result says so. An activity change is waited for, like `harmony_start_activity`,
+  and history records it once, as this server's.
+- Such a key goes through every guard a press has (busy guard, rate limit, volume-up cap, dry run), and is
+  refused while this hub's activity limit is spent, since any key may turn out to start or stop an
+  activity; one that did takes that limit's token.
+- The remote's Off key, `PowerOffActivity`, is not offered and is refused by name: that is
+  `harmony_power_off`. Holding a key is refused: taps only.
+- `harmony_send_command` stays `everyday`: what a key can cause is a press, an activity start
+  (`everyday`), a power off or the hub's sleep timer (`power-off`), Help or a layer, none above it.
+
+When the hub can't resolve a key it sends nothing and says why: no map for the slot (`device=` still
+works, or set `remote_slot`), nothing bound to the key (the result lists the keys that are), no activity
+running, or its remote service is down.
 
 ### Sleep timer
 
@@ -371,6 +401,7 @@ Per hub, also:
 | --------- | ------- | ------------ |
 | `backend` | `auto`  | `auto`: ask the hub whether it runs Harmony-NG (see [Harmony-NG hubs](#harmony-ng-hubs)) and use its own API if so. `stock`: use Logitech's protocol on 8088 and never ask; on a Harmony-NG hub that is its **unauthenticated** shim, by your choice. `harmony-ng`: always Harmony-NG's API, never 8088 |
 | `token`   | *(none)* | A Harmony-NG personal access token (`pat_...`), for its own API ([Creating a token](#creating-a-token)). Only here: never on the command line or in the environment. Redacted in logs and shown nowhere |
+| `remote_slot` | `1` | Harmony-NG only: the remote slot (1 to 6) whose key map resolves a press without a device ([Through the running activity on Harmony-NG](#through-the-running-activity-on-harmony-ng)). Slot 1 is the first remote paired with the hub |
 
 ```json
 { "host": "192.0.2.62", "name": "Office", "backend": "harmony-ng", "token": "pat_..." }
@@ -468,8 +499,10 @@ service token, if you admit one, gets only `MCP_AUTOMATION_TIERS` (default `read
 - `power-off`: `harmony_power_off`, and `harmony_set_sleep_timer` when it sets a timer (`minutes` above 0; 0
   cancels, which is `everyday`).
 - `everyday`: `harmony_start_activity`, `harmony_send_command` (it can press any button, power-on and
-  power-toggle included, so it is never `power-off`), `harmony_tune_channel`, `harmony_fix_device` (it can
-  send `PowerOn` or `PowerToggle`, so the same reasoning applies), and `harmony_send_feedback` when it is
+  power-toggle included, so it is never `power-off`; on a Harmony-NG hub a key of its key map can also start
+  or stop an activity, run Help, or set the hub's sleep timer, none of them above `everyday`),
+  `harmony_tune_channel`, `harmony_fix_device` (it can send `PowerOn` or `PowerToggle`, so the same reasoning
+  applies), and `harmony_send_feedback` when it is
   switched on (so an automated caller cannot file reports unless you add `everyday` to `MCP_AUTOMATION_TIERS`).
 - `costly`: none is costly; no tool asks for confirmation.
 
@@ -732,6 +765,7 @@ simulator only:
 | `H-NG-START`       | medium     | simulator-only |
 | `H-NG-SEND`        | medium     | simulator-only |
 | `H-NG-CONFIG-PUSH` | medium     | simulator-only |
+| `H-NG-ACTIVITY-KEYS` | medium   | simulator-only |
 
 "High" means aioharmony itself depends on it, and Home Assistant's Harmony integration runs on
 aioharmony. `test_assumptions.py` fails if this table and `assumptions.py` disagree.

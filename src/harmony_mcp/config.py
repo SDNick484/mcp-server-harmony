@@ -26,6 +26,9 @@ that is its unauthenticated shim, so it is a deliberate choice) or ``"harmony-ng
 
     {"host": "192.0.2.62", "name": "Office", "backend": "harmony-ng", "token": "pat_..."}
 
+A Harmony-NG hub may also say which remote slot's key map a press "through the running activity" uses,
+``"remote_slot"``, 1 to 6 (default 1; ng_client.py, activity keys).
+
 ``name`` is optional. Each hub has its own name, set in the Harmony app
 (aioharmony reports it as ``friendlyName``), and ``check`` saves that name here
 the first time it sees the hub, so the name is known even when a hub is
@@ -100,6 +103,9 @@ class HubSettings:
     # Harmony-NG's personal access token, for its own API (ng_client.py, the Authorization header). Kept out
     # of repr, so a log line or a traceback that prints the settings can't carry it.
     token: str | None = field(default=None, repr=False)
+    # Harmony-NG only: the remote slot (1 to 6) whose key map resolves a press sent "through the running
+    # activity" (ng_client.py, activity keys; Harmony-NG's docs/API.md 4.12). Slot 1 is the first paired remote.
+    remote_slot: int = 1
 
 
 @dataclass(frozen=True)
@@ -259,6 +265,18 @@ def _token(raw: Any, hub: str, problems: list[str]) -> str | None:
     return token
 
 
+REMOTE_SLOTS = range(1, 7)  # Harmony-NG's slots 1 to 6 (docs/API.md 4.12, 7.6)
+
+
+def _remote_slot(raw: Any, hub: str, problems: list[str]) -> int:
+    if raw is None:
+        return 1
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw in REMOTE_SLOTS:
+        return raw
+    problems.append(f"ignoring remote_slot {raw!r} for hub {hub} in config.json: expected a whole number from 1 to 6")
+    return 1
+
+
 def _file_hubs(data: dict[str, Any], problems: list[str] | None = None) -> list[HubSettings]:
     """The hubs in config.json, in order, without duplicates."""
     problems = [] if problems is None else problems
@@ -278,6 +296,7 @@ def _file_hubs(data: dict[str, Any], problems: list[str] | None = None) -> list[
                 _channels(e.get("channels"), host, problems),
                 _backend(e.get("backend"), host, problems),
                 _token(e.get("token"), host, problems),
+                remote_slot=_remote_slot(e.get("remote_slot"), host, problems),
             )
         else:
             problems.append(f"ignoring hub entry {e!r} in config.json: expected a host or {{host, name}}")

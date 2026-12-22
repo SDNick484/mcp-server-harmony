@@ -65,6 +65,12 @@ log = logging.getLogger(__name__)
 # power "off" rather than listed as an activity.
 POWER_OFF_ID = -1
 
+# The "device" of a key of a Harmony-NG hub's remote key map (ng_client.py, activity keys): the hub decides
+# which device gets it, and says so only when the key is pressed. Never a real id (Harmony-NG's are 1 and up),
+# and never sent as one: HubClient sends such a Command as a key press, never as a device command.
+HUB_RESOLVED = -3
+HUB_RESOLVED_NAME = "resolved by the hub when pressed"
+
 
 @dataclass(frozen=True)
 class Command:
@@ -293,6 +299,8 @@ class Catalog:
         return next((d for d in self.devices if d.device_id == device_id), None)
 
     def device_name(self, device_id: int) -> str:
+        if device_id == HUB_RESOLVED:
+            return HUB_RESOLVED_NAME
         d = self.device_by_id(device_id)
         return d.name if d else str(device_id)
 

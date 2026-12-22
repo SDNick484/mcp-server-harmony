@@ -20,7 +20,17 @@ from aioharmony.const import ClientCallbackType, SendCommandDevice
 from aiohttp import web
 
 from harmony_mcp.catalog import POWER_OFF_ID
-from harmony_mcp.ng_client import UNKNOWN_TARGET, NgApi, NgAuthError, _frames, catalog_from_ng
+from harmony_mcp.ng_client import (
+    UNKNOWN_TARGET,
+    KeyAnswer,
+    NgApi,
+    NgAuthError,
+    NgError,
+    NgKeyRefused,
+    _frames,
+    _hub_text,
+    catalog_from_ng,
+)
 from harmony_mcp.sim.fake_ng_hub import FakeHarmonyNg, load_ng_fixture
 
 from .test_contract import eventually
@@ -345,3 +355,137 @@ async def test_a_press_without_a_connection_is_an_error_not_an_exception(hub, re
     assert [(e.code, e.msg) for e in errors] == [("connection", "not connected to the hub")]
     assert await a.start_activity(WATCH_TV) == (False, "not connected to the hub")
     assert await a.ping() is False
+
+
+# --- activity keys (docs/API.md 4.12, 10.7f at tag v4.0.1) --------------------------------------------
+# ASSUMPTION H-NG-ACTIVITY-KEYS: the capability flag, the key list, one tap answered with what it ran, the refusals.
+WATCH_TV_KEYS = [
+    "Blue",
+    "ChannelDown",
+    "ChannelUp",
+    "Green",  # the map's "-1" entry: bound in every activity and while off
+    "Guide",  # a layer toggle: listed only while an activity runs
+    "Info",
+    *[f"Number{d}" for d in range(10)],  # Watch TV's numpadDevice, the TV: its 0 to 9
+    "NumberPlus",  # the TV's "-"; it has no Enter, so no NumberEnter
+    "PowerOffActivity",  # while an activity runs
+    "Red",
+    "Select",
+    "VolumeDown",
+    "VolumeMute",
+    "VolumeUp",
+    "Yellow",
+]
+
+
+async def test_the_capability_comes_from_the_status(hub, api):
+    assert api.activity_keys_supported and "activity_keys" in api.capabilities
+    hub.capabilities.remove("activity_keys")
+    await api.refresh()
+    assert not api.activity_keys_supported
+
+
+async def test_the_key_list_follows_the_running_activity(hub, api):
+    assert await api.activity_keys(1) == ["Green"]  # nothing runs: the fallback entry only
+    assert (await api.start_activity(WATCH_TV))[0]
+    assert await api.activity_keys(1) == WATCH_TV_KEYS
+    assert hub.requests[-1] == "/api/activity-keys" and set(hub.auth) == {"bearer"}
+    assert hub.key_requests == []  # reading the list presses nothing
+
+
+async def test_a_tap_answers_what_the_hub_sent(hub, api):
+    assert (await api.start_activity(WATCH_TV))[0]
+    answer = await api.press_activity_key(1, "VolumeUp")
+    assert answer == KeyAnswer(button="VolumeUp", kind="command", device_id=BAR, command="VolumeUp")
+    assert hub.key_requests == [{"slot": 1, "button": "VolumeUp", "action": "tap"}]  # a tap, always
+    number = await api.press_activity_key(1, "NumberPlus")  # the numpadDevice's "-" (7.6)
+    assert (number.device_id, number.command) == (TV, "-")
+    assert hub.presses == []  # the hub sent them; no send_command frame of ours
+
+
+async def test_names_that_are_not_key_names_are_never_sent(hub, api):
+    for bad in ("Volume Up", "", "x" * 64, "Vol/Up"):
+        with pytest.raises(ValueError):
+            await api.press_activity_key(1, bad)
+    with pytest.raises(ValueError):
+        await api.press_activity_key(7, "VolumeUp")
+    assert hub.key_requests == []
+
+
+async def test_the_hubs_refusals_keep_their_reason(hub, api):
+    async def refused(slot: int, key: str) -> tuple[int, str]:
+        with pytest.raises(NgKeyRefused) as exc:
+            await api.press_activity_key(slot, key)
+        return exc.value.status, exc.value.reason
+
+    assert await refused(1, "VolumeUp") == (409, "no_activity")  # nothing runs, and "-1" doesn't bind it
+    assert (await api.start_activity(WATCH_TV))[0]
+    assert await refused(1, "Play") == (409, "unbound")  # Watch TV binds no Play
+    assert await refused(2, "VolumeUp") == (404, "no_map")  # no map saved for slot 2
+    hub.failing_commands.add("VolumeUp")
+    assert await refused(1, "VolumeUp") == (500, "failed")
+    hub.rf_running = False
+    assert await refused(1, "VolumeDown") == (503, "rf_unavailable")
+    assert hub.key_presses == []  # nothing ran
+    for slot, reason in ((1, "rf_unavailable"), (2, "no_map")):
+        hub.rf_running = slot == 2  # hub_rf down for slot 1; up, without a map, for slot 2
+        with pytest.raises(NgKeyRefused) as exc:
+            await api.activity_keys(slot)
+        assert exc.value.reason == reason
+
+
+async def test_the_hubs_own_text_is_cut_and_made_printable(hub, api):
+    assert (await api.start_activity(WATCH_TV))[0]
+    hub.failing_commands.add("VolumeUp")
+    with pytest.raises(NgKeyRefused) as exc:
+        await api.press_activity_key(1, "VolumeUp")
+    assert exc.value.error == "IR transmit failed"
+    assert _hub_text("a\nb" + "c" * 500) == "a b" + "c" * 157 and _hub_text(None) == "no reason given"
+
+
+async def test_a_key_bound_to_an_activity_start_settles_like_a_start(hub, api, rec):
+    assert (await api.start_activity(WATCH_TV))[0]
+    answer = await api.press_activity_key(1, "Red")
+    assert (answer.kind, answer.activity, answer.state) == ("activity_start", WATCH_SHIELD, "starting")
+    assert await api.settle_key_transition(WATCH_SHIELD) == (True, None)
+    assert api.current_activity == (WATCH_SHIELD, "Watch Shield") and api.transition is None
+    assert rec.of("starting")[-1] == (WATCH_SHIELD, "Watch Shield")  # named, not "an activity"
+    assert hub.started == ["1", "2"]
+    off = await api.press_activity_key(1, "PowerOffActivity")  # the client never sends it; the hub would stop
+    assert off.kind == "activity_stop" and await api.settle_key_transition(POWER_OFF_ID) == (True, None)
+
+
+async def test_help_and_the_hubs_sleep_timer_are_answered_as_such(hub, api):
+    assert (await api.start_activity(WATCH_TV))[0]
+    help_ = await api.press_activity_key(1, "Info")
+    assert (help_.kind, help_.activity, help_.devices) == ("help", WATCH_TV, ("Office Sound Bar",))
+    timer = await api.press_activity_key(1, "Yellow")
+    assert (timer.kind, timer.minutes) == ("sleep_timer", 30) and hub.sleep_timer == 30
+    layer = await api.press_activity_key(1, "Guide")
+    assert (layer.kind, layer.layer_on) == ("layer", True)
+    # The layer is the activity's own: VolumeUp now goes to the TV, until Guide again.
+    assert (await api.press_activity_key(1, "VolumeUp")).device_id == TV
+
+
+async def test_firmware_without_activity_keys(rec):
+    fake = FakeHarmonyNg(token=TOKEN)
+    fake.capabilities.remove("activity_keys")
+    await fake.start()
+    a = NgApi("127.0.0.1", token=TOKEN, port=fake.port, callbacks=rec.callbacks())
+    try:
+        assert await a.connect() and not a.activity_keys_supported
+        with pytest.raises(NgError, match="HTTP 404"):
+            await a.activity_keys(1)
+        with pytest.raises(NgKeyRefused) as exc:
+            await a.press_activity_key(1, "VolumeUp")
+        assert (exc.value.status, exc.value.reason, exc.value.error) == (400, "unknown", "unknown action")
+    finally:
+        await a.close()
+        await fake.stop()
+
+
+async def test_a_refused_token_on_the_key_list_is_an_auth_error(hub, api):
+    await hub.revoke()
+    with pytest.raises(NgAuthError):
+        await api.activity_keys(1)
+    assert api.auth_failed == 401

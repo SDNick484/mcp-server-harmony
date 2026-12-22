@@ -653,8 +653,8 @@ mcp-server-harmony doctor
    it running (time it); then `$ACT` (a switch, no power off in between); then `power_off hub="$NG"`. Each
    `sent` names `start_activity` or `stop_activity`. **H-NG-START**, **H-NG-STATE**
 6. **A press.** With `$ACT` running, `send_command command=VolumeUp device="$DEV" repeat=2 hub="$NG"`: two
-   steps, `sent` names `send_command`. Without `device`, the same call is refused, naming the activity's devices
-   (Harmony-NG routes no buttons). Then `tune_channel channel=5 device="$DEV" hub="$NG"` if the TV has digits.
+   steps, `sent` names `send_command`. (Without `device`, the same call goes through the hub's key map: step 10.)
+   Then `tune_channel channel=5 device="$DEV" hub="$NG"` if the TV has digits.
    **H-NG-SEND**
 7. **The busy guard.** Start `$OTHER` and, while it is still starting, `send_command command=Mute device="$DEV"
    hub="$NG"`: refused as busy, and nothing reaches the TV. **H-NG-STATE**
@@ -664,9 +664,32 @@ mcp-server-harmony doctor
    activity in the web UI: the new name shows in `list_activities` without a restart. **H-NG-CONFIG-PUSH**
 9. **The other hubs.** Throughout, the stock or Melodious hub keeps working (`start_activity` and a press on it),
    and `get_status` shows it `backend: "stock"`.
+10. **Through the running activity (activity keys).** Needs a remote paired in slot 1, or a key map saved for slot
+    1 in Harmony-NG's web UI (or set `"remote_slot"` to the slot that has one), and the token's role `user`. Write
+    down first, from the web UI's key editor, what `$ACT`'s map binds `VolumeUp`, a channel key and one colour key
+    to. With `$ACT` running:
+    1. `call list_commands hub="$NG"`: `source` ends `(keys of remote slot 1's key map)`, every `device` reads
+       `resolved by the hub when pressed`, `PowerOffActivity` is not listed, and the names match the keys the map
+       binds in `$ACT` (and the number keys, when the activity has a number-pad device).
+    2. `call -v send_command command=VolumeUp repeat=2 hub="$NG"`: two steps on the device the map names, `sent`
+       twice `activity_key slot=1 VolumeUp: <device>/<command>` matching the web UI, and the `-v` frames show
+       `activity_key` with `"cmdAction": "tap"` and an ack with `"kind": "command"`.
+    3. `tune_channel channel=5 hub="$NG"` if the activity's number pad goes to a tuner: `sent` lists `Number5`.
+    4. A colour key bound to an activity start or Help in the map (add one in the web UI if none is): `send_command
+       command=<that key> hub="$NG"`. The result says what the hub did (switched to the other activity, or Help
+       and the devices it asks about), `get_status` follows, and `get_history` has one change with
+       `source: this_server`. Put the map back afterwards.
+    5. `send_command command=PowerOffActivity hub="$NG"`: refused by name, pointing to `power_off`; nothing happens.
+       A key the map doesn't bind in `$ACT` (pick one from 15.10.1's list that is missing): refused before
+       anything is sent, pointing to `list_commands`.
+    6. Set `"remote_slot": 6` (a slot with no remote and no map), restart, and `send_command command=VolumeUp
+       hub="$NG"`: refused, saying slot 6 has no key map and that `device=` still works; nothing happens. Put
+       the slot back.
+    **H-NG-ACTIVITY-KEYS** (the routes, the role, the capability flag, the answer's shape). If a step disagrees,
+    keep the `-v` output: it is the reply shape the simulator should have had.
 
 Confirms: **H-NG-HEALTH** (1), **H-NG-AUTH** (1, 2), **H-NG-INVENTORY** (1), **H-NG-STATE** (4, 5, 7),
-**H-NG-PROGRESS** (4), **H-NG-START** (5), **H-NG-SEND** (6), **H-NG-CONFIG-PUSH** (8).
+**H-NG-PROGRESS** (4), **H-NG-START** (5), **H-NG-SEND** (6), **H-NG-CONFIG-PUSH** (8), **H-NG-ACTIVITY-KEYS** (10).
 
 ---
 
@@ -703,6 +726,7 @@ Confirms: **H-NG-HEALTH** (1), **H-NG-AUTH** (1, 2), **H-NG-INVENTORY** (1), **H
 | `H-NG-START`       | 15   | medium            | 15.5 |
 | `H-NG-SEND`        | 15   | medium            | 15.6 |
 | `H-NG-CONFIG-PUSH` | 15   | medium            | 15.8 (a rename in the web UI) |
+| `H-NG-ACTIVITY-KEYS` | 15 | medium            | 15.10: a remote paired or a key map saved for the slot; the user role suffices |
 
 ## What to send back if something fails
 

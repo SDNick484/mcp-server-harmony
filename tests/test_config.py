@@ -86,3 +86,19 @@ def test_a_bad_feedback_value_is_a_problem_and_leaves_it_off(config_dir, monkeyp
     (config_dir / "config.json").write_text(json.dumps({"hubs": [{"host": LIVING}], "feedback": "yes"}))
     s = load_settings()
     assert s.feedback is False and any("config.json" in p and "feedback" in p for p in s.problems)
+
+
+def test_remote_slot_per_hub(config_dir):
+    """Harmony-NG's remote slot for presses through its key map: 1 to 6, default 1; anything else is a problem."""
+    hubs = [
+        {"host": LIVING},
+        {"host": DEN, "remote_slot": 3},
+        {"host": "192.0.2.24", "remote_slot": 7},
+        {"host": "192.0.2.22", "remote_slot": "2"},
+        {"host": "192.0.2.23", "remote_slot": True},
+    ]
+    (config_dir / "config.json").write_text(json.dumps({"hubs": hubs}))
+    s = load_settings()
+    assert [h.remote_slot for h in s.hubs] == [1, 3, 1, 1, 1]
+    bad = [p for p in s.problems if "remote_slot" in p]
+    assert len(bad) == 3 and all("expected a whole number from 1 to 6" in p for p in bad)
