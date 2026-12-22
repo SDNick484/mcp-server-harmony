@@ -25,9 +25,9 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=2.3,<3",
-    "aioharmony>=1.0.10,<2",
-    "aiohttp>=3.9",          # already required by aioharmony; used directly by the fake hub and doctor
-    "pyjwt[crypto]>=2.10",   # verifying Cloudflare Access assertions (remote.py)
+    "aioharmony>=1.0.11,<2",  # 1.0.11 times out a hub that accepts TCP and never answers
+    "aiohttp>=3.14.4",       # also used directly (fake hub, doctor, Harmony-NG); 3.14.4 fixes advisories on crafted responses
+    "pyjwt[crypto]>=2.15.0", # verifying Cloudflare Access assertions (remote.py); 2.15.0 fixes a RecursionError
     "uvicorn>=0.31",         # the HTTP transport (remote.py)
     "typing_extensions>=4.7",
 ]

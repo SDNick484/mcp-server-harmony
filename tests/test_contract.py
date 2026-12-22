@@ -228,6 +228,55 @@ async def test_refused_handshake_keeps_retrying(fake_hub):
         await c.stop()
 
 
+async def test_reconnects_after_a_hub_that_accepts_tcp_and_never_answers(client, fake_hub, monkeypatch):
+    """H-RECONNECT: a hub partway through a reboot can take the connection and say nothing.
+
+    aioharmony's own reconnect loop calls hub_connect() with no outer timeout, so
+    before 1.0.11 (no sock_read on its session) the first silent websocket
+    upgrade stalled it for good: the hub stayed unreachable until the service
+    restarted, because our supervisor only restarts a task that raised. Here the
+    loop must give up on each silent attempt, try again (more than one stalled
+    request proves it kept going), and bring the client back by itself once the
+    hub answers, with the state re-read: the activity changed while it was away.
+    A hang is a failure: every wait is bounded, and the test as a whole is too.
+    """
+    monkeypatch.setattr(ws_connector, "DEFAULT_TIMEOUT", 0.4)  # upstream's own test does this; 5 s is too slow here
+    async with asyncio.timeout(20):
+        fake_hub.faults.no_answer = "handshake"
+        await fake_hub.drop_connections()
+        await eventually(lambda: not client.available, timeout=2)
+        await eventually(lambda: fake_hub.stalled >= 1, timeout=6)  # the loop is now waiting on a silent hub
+        assert not client.available and fake_hub.handshakes == 1
+        fake_hub.current_activity = WATCH_SHIELD  # changed by the remote while we could not hear the hub
+        fake_hub.faults.no_answer = None
+        await eventually(lambda: client.available, timeout=8)  # 0.4 s timeout, then aioharmony's 2 s backoff
+        assert fake_hub.handshakes == 2
+        await eventually(lambda: client.snapshot()["current_activity"] == {"id": WATCH_SHIELD, "name": "Watch Shield"})
+        assert (await client.power_off()).changed
+
+
+async def test_a_hub_that_never_answers_provisioning_is_retried(fake_hub, monkeypatch):
+    """H-PROVISION: the first connect gives up on a silent provisioning POST, and we keep retrying.
+
+    From aioharmony 1.0.11 the POST itself times out (sock_read), so connect()
+    returns False and our backoff tries again within a second. Before that only
+    connect()'s own 25 s bound ended the attempt, so this fails on 1.0.10 too:
+    a hub that is silent for a while is not tried again for a long time.
+    """
+    monkeypatch.setattr(ws_connector, "DEFAULT_TIMEOUT", 0.4)
+    fake_hub.faults.no_answer = "provisioning"
+    c = HubClient(HubSettings("127.0.0.1"), protocol="WEBSOCKETS")
+    await c.start()
+    try:
+        async with asyncio.timeout(20):
+            await eventually(lambda: fake_hub.stalled >= 2, timeout=8)
+            assert not c.available and fake_hub.handshakes == 0
+            fake_hub.faults.no_answer = None
+            await eventually(lambda: c.available, timeout=8)
+    finally:
+        await c.stop()
+
+
 async def test_unreachable_hub_never_blocks_startup(monkeypatch):
     port = free_port_on("127.0.0.1")  # nothing listens here
     monkeypatch.setattr(ws_connector, "DEFAULT_HUB_PORT", port)
