@@ -330,7 +330,7 @@ ASSUMPTIONS: tuple[Assumption, ...] = (
         "and on the WebSocket upgrade, and answers a missing, unknown or revoked token with HTTP 401 (403 for a role "
         "without the right), refusing the upgrade rather than opening a socket. A token with role user may read "
         "status, inventory, activities and the current activity, and start, power off and send commands.",
-        _NG_DOCS + "sections 11.3 to 11.6",
+        _NG_DOCS + "sections 11.3 to 11.6; section 11.5 re-read at tag v4.0.1, the same for these routes",
         "medium",
         note=_NG_NOTE,
     ),
@@ -386,6 +386,24 @@ ASSUMPTIONS: tuple[Assumption, ...] = (
         _NG_DOCS + "section 10.10",
         "medium",
         note=_NG_NOTE,
+    ),
+    Assumption(
+        "H-NG-ACTIVITY-KEYS",
+        "A Harmony-NG hub whose GET /api/status lists the capability activity_keys answers, to a user-role token, "
+        "GET /api/activity-keys?slot=N with {keys: [...]}, the key names that run something now in remote slot N "
+        "(PowerOffActivity among them while an activity runs), and the WebSocket action activity_key {slot, button, "
+        "cmdAction: tap} with an ack that says what the key ran: kind command with deviceId and command, or "
+        "activity_start (with activity and the start's state), activity_stop, help, sleep_timer (minutes), layer, or "
+        "none. A refusal is ok false with code and reason: 404 no_map, 409 no_activity or unbound, 503 "
+        "rf_unavailable (nothing ran), or failed (what ran was refused). An activity a key starts or stops is pushed "
+        "as activity_state like any other. The number keys are Number0 to Number9, NumberPlus (its aliases '-', '.' "
+        "and Dash on the activity's number-pad device) and NumberEnter. Firmware without the flag has none of this.",
+        "Harmony-NG docs/API.md at tag v4.0.1, sections 1.2, 4.12, 7.6, 10.7f, 10.13 and 11.5 (also documented at "
+        "the final v4.0.0, per issue #60)",
+        "medium",
+        note="Simulator only (sim/fake_ng_hub.py implements the docs, with slot 1's key map in office_ng.json); "
+        "not tried on a Harmony-NG hub yet (step 15.10). The fields of a layer answer, and how a map spells an "
+        "activity start, stop or Help binding, are not in the docs: the client does not depend on them.",
     ),
 )
 

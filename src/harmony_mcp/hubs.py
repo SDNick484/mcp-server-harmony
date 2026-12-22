@@ -34,7 +34,7 @@ from .channels import favorite
 from .client import ApiFactory, HarmonyError, HubClient, NgFactory, Prober
 from .config import Settings, config_dir
 from .history import HISTORY_FILE, History
-from .ng_client import NgApi
+from .ng_client import ACTIVITY_KEYS_SINCE, NgApi
 
 T = TypeVar("T")
 log = logging.getLogger(__name__)
@@ -179,15 +179,35 @@ class HubRegistry:
         A Harmony-NG activity names its devices and its start and stop sequences, but no button routing
         (docs/API.md 4.1, 4.6; its remotes' key maps are separate, per remote, and admin-only). Picking a device
         for "volume up" from that would be a guess, and a guess is the wrong device: so the caller names one.
+        A hub whose firmware offers activity keys resolves the running activity's keys itself (``buttons``).
         """
         if h.catalog.origin == "harmony-ng":
             names = [h.catalog.device_name(i) for i in activity.device_ids]
+            if h.activity_keys_supported:
+                # Only the running activity's keys can be resolved: the hub answers for "now", not for an activity.
+                how = " Its key map answers for the running activity only: start it, then list its keys with no target."
+            else:
+                how = (
+                    f" Harmony-NG {ACTIVITY_KEYS_SINCE} and later can resolve the running activity's keys itself (the "
+                    "activity_keys capability), which this hub's firmware doesn't list."
+                )
             raise HarmonyError(
                 f"{h.name} runs Harmony-NG, whose activities don't say which device gets which button, so this "
                 f"server can't send through {activity.name}. Name the device (device=...)"
                 + (f": {activity.name} uses {_list(names)}." if names else ".")
+                + how
             )
         return activity.commands
+
+    async def buttons(self, h: HubClient, activity: Activity, doing: str | None = None) -> tuple[Command, ...]:
+        """What "through `activity`" can press on hub `h`: the activity's routed buttons on a stock hub; on a
+        Harmony-NG hub whose firmware offers activity keys, the keys its remote slot's map runs now, while that
+        activity is the running one (the hub picks each key's device when it is pressed; HubClient.activity_keys).
+        Anything else is activity_buttons' refusal. ``doing``: a press follows (see HubClient.activity_keys).
+        """
+        if h.catalog.origin == "harmony-ng" and h.activity_keys_supported and h.activity_id == activity.activity_id:
+            return await h.activity_keys(doing)
+        return self.activity_buttons(h, activity)
 
     def _one(
         self,
@@ -250,7 +270,7 @@ class HubRegistry:
             lambda h: [d.name for d in h.catalog.devices],
         )
 
-    def commands_for(self, target: str | None, hub: str | None) -> tuple[HubClient, str, tuple[Command, ...]]:
+    async def commands_for(self, target: str | None, hub: str | None) -> tuple[HubClient, str, tuple[Command, ...]]:
         """(hub, "activity X" or "device Y", its commands) for an activity or device name.
 
         None means the running activity. A name may be an activity on one hub
@@ -258,7 +278,7 @@ class HubRegistry:
         """
         if target is None:
             running_hub, running = self.running(hub)
-            return running_hub, f"activity {running.name}", self.activity_buttons(running_hub, running)
+            return running_hub, f"activity {running.name}", await self.buttons(running_hub, running)
         target, hub = self.qualify(
             target, hub, lambda h, n: h.catalog.activity(n) is not None or h.catalog.device(n) is not None
         )
@@ -272,8 +292,9 @@ class HubRegistry:
             if (d := h.catalog.device(target)) is not None:
                 hits.append((h, f"device {d.name}", d.commands))
         if len(hits) == 1:
-            if 0 in activities:
-                self.activity_buttons(hits[0][0], activities[0])  # refuses on Harmony-NG
+            if 0 in activities:  # refuses on Harmony-NG, unless it is the running activity of a hub with activity keys
+                h, what, _ = hits[0]
+                return h, what, await self.buttons(h, activities[0])
             return hits[0]
         if hits:
             where = _list([f"{h.name} ({what})" for h, what, _ in hits])

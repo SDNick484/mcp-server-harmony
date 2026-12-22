@@ -27,6 +27,11 @@ Harmony-NG assumption in assumptions.py):
   - actions on that WebSocket, each answered by an ack with our msgId: start_activity and
     stop_activity (10.4, 10.5), send_command (10.3), get_state (10.2), ping (10.1).
     ASSUMPTION H-NG-START, H-NG-SEND
+  - activity keys, from docs/API.md at tag v4.0.1, only when /api/status lists the capability ``activity_keys``
+    (1.2): GET /api/activity-keys?slot=N (4.12), the keys a remote slot's key map runs now in the running
+    activity, and the WebSocket action activity_key (10.7f), one tap of one of them, which the hub looks up as
+    the remote's key and answers with what it ran (``kind``). Both are open to a ``user`` token (11.5). The
+    per-remote maps themselves (/api/rf-mapping) are admin-only and never read. ASSUMPTION H-NG-ACTIVITY-KEYS
 
 What it never does: follow a redirect (the token would go wherever it points), retry after a 401 or
 403 (the same token is refused again, and a loop would hammer the hub's failed-login limit), put the
@@ -43,6 +48,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -65,6 +71,21 @@ MAX_REST_BODY = 2_000_000
 # Our frames are tiny; the hub's can exceed 4 KB (the snapshot) but carry no inventory.
 MAX_WS_FRAME = 1_000_000
 
+# Activity keys (docs/API.md 4.12 at tag v4.0.1). ASSUMPTION H-NG-ACTIVITY-KEYS
+ACTIVITY_KEYS = "activity_keys"  # the capability flag in GET /api/status (1.2)
+# The first Harmony-NG release whose docs/API.md documents it (the final 4.0.0; the flag, not the version, decides).
+ACTIVITY_KEYS_SINCE = "4.0.0"
+# A key name: "letters, digits, _ and -, under 64 bytes". Anything else is never sent, and never listed.
+KEY_NAME = re.compile(r"[A-Za-z0-9_-]{1,63}")
+# The remote's Off key: it powers the activity off. Never pressed through this path (harmony_power_off is that).
+POWER_OFF_KEY = "PowerOffActivity"
+# What a key resolved to. Anything else the hub answers is "unknown" here.
+KEY_KINDS = frozenset({"command", "activity_start", "activity_stop", "help", "sleep_timer", "layer", "none"})
+# The refusals 4.12 lists. Anything else is "unknown".
+KEY_REASONS = frozenset({"invalid_slot", "bad_request", "no_map", "no_activity", "unbound", "rf_unavailable", "failed"})
+# The hub's own text is passed on only for "failed" (what ran was refused): at most this much, printable only.
+MAX_HUB_TEXT = 160
+
 
 class NgAuthError(Exception):
     """The hub refused the token (401) or its rights (403). Never retried."""
@@ -80,6 +101,77 @@ class NgError(Exception):
 
 class _Redirected(Exception):
     """Raised from the session's redirect hook, so no request (the WebSocket's included) follows one."""
+
+
+class NgKeyRefused(Exception):
+    """The hub refused an activity keys read or press with one of docs/API.md 4.12's reasons.
+
+    ``status`` is the HTTP status (the ack's ``code`` on the WebSocket), ``reason`` one of KEY_REASONS or
+    "unknown", ``error`` the hub's own sentence, cut and made printable (hub data: shown only for ``failed``).
+    Every reason but ``failed`` means nothing ran (4.12: ``unbound`` "comes only when nothing ran").
+    """
+
+    def __init__(self, status: int, reason: str, error: str) -> None:
+        super().__init__(f"{reason} (HTTP {status})")
+        self.status = status
+        self.reason = reason
+        self.error = error
+
+
+@dataclass(frozen=True)
+class KeyAnswer:
+    """What one key press resolved to, as the hub answered it (docs/API.md 4.12, 10.7f).
+
+    kind: one of KEY_KINDS, or "unknown". For ``command``: ``device_id`` and ``command``. For ``activity_start``:
+    ``activity`` (the target) and ``state`` (``starting`` or ``queued``, the start's own ack, 10.4); for
+    ``activity_stop``: ``state``. For ``sleep_timer``: ``minutes``. For ``help``: ``activity`` and ``devices``, the
+    names of the devices with a power toggle the hub now asks about (10.6b). For ``layer``: ``layer_on``.
+    """
+
+    button: str
+    kind: str
+    device_id: int | None = None
+    command: str | None = None
+    activity: int | None = None
+    state: str | None = None
+    minutes: int | None = None
+    devices: tuple[str, ...] = ()
+    layer_on: bool | None = None
+
+
+def _hub_text(raw: Any) -> str:
+    """Hub-supplied text, made safe to show: printable, one line, cut short."""
+    text = "".join(ch if ch.isprintable() else " " for ch in str(raw or "")).strip()
+    return text[:MAX_HUB_TEXT] or "no reason given"
+
+
+def _key_refusal(status: int, doc: Any) -> NgKeyRefused:
+    reason = doc.get("reason") if isinstance(doc, dict) else None
+    error = doc.get("error") if isinstance(doc, dict) else None
+    return NgKeyRefused(status, reason if reason in KEY_REASONS else "unknown", _hub_text(error))
+
+
+def _key_answer(button: str, doc: dict[str, Any]) -> KeyAnswer:
+    kind = doc.get("kind")
+    command = doc.get("command")
+    minutes = doc.get("minutes")
+    state = doc.get("state")
+    toggles = doc.get("toggleDevices")
+    return KeyAnswer(
+        button=button,
+        kind=kind if kind in KEY_KINDS else "unknown",
+        device_id=_ng_id(doc.get("deviceId")),
+        command=_hub_text(command) if isinstance(command, str) and command else None,
+        activity=_ng_id(doc.get("activity")),
+        state=state if state in ("starting", "stopping", "queued") else None,
+        minutes=minutes if isinstance(minutes, int) and not isinstance(minutes, bool) else None,
+        devices=tuple(
+            _hub_text(t["name"])
+            for t in (toggles if isinstance(toggles, list) else [])
+            if isinstance(t, dict) and t.get("name")
+        ),
+        layer_on=doc["on"] if isinstance(doc.get("on"), bool) else None,
+    )
 
 
 @dataclass(frozen=True)
@@ -201,6 +293,9 @@ class NgApi:
         self.callbacks = callbacks
         self.name: str | None = None
         self.fw_version: str | None = None
+        # The features this firmware has (GET /api/status's capabilities, docs/API.md 1.2). Empty when it lists
+        # none, as an older Harmony-NG does: then nothing that needs a flag is asked for.
+        self.capabilities: frozenset[str] = frozenset()
         self.catalog = Catalog(origin="harmony-ng")
         # The status of the hub's refusal (401 or 403), once it refused. HubClient turns it into the problem.
         self.auth_failed: int | None = None
@@ -260,6 +355,17 @@ class NgApi:
 
     async def _get(self, path: str) -> Any:
         """GET a JSON route. 401/403 raises NgAuthError (and is remembered); anything else wrong, NgError."""
+        status, doc = await self._fetch(path)
+        if status != 200:
+            raise NgError(f"{path} answered HTTP {status}")
+        return doc
+
+    async def _fetch(self, path: str) -> tuple[int, Any]:
+        """GET a JSON route: (status, its JSON). For a route whose errors carry a JSON reason (4.12).
+
+        401/403 raises NgAuthError (and is remembered), a redirect or a 200 that isn't JSON NgError; another
+        status comes back with its body, or None when that isn't JSON.
+        """
         session = self._ensure_session()
         try:
             async with (
@@ -271,8 +377,7 @@ class NgApi:
                     raise NgAuthError(resp.status)
                 if 300 <= resp.status < 400:
                     raise NgError(f"{path} answered with a redirect (HTTP {resp.status}), which is never followed")
-                if resp.status != 200:
-                    raise NgError(f"{path} answered HTTP {resp.status}")
+                status = resp.status
                 body = await read_capped(resp, MAX_REST_BODY)
         except TimeoutError:
             raise NgError(f"{path}: no answer within {self.request_timeout:g} s") from None
@@ -282,9 +387,11 @@ class NgApi:
         if body is None:
             raise NgError(f"{path} answered more than {MAX_REST_BODY} bytes")
         try:
-            return json.loads(body.decode("utf-8"))
+            return status, json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
-            raise NgError(f"{path} answered something that isn't JSON") from None
+            if status == 200:
+                raise NgError(f"{path} answered something that isn't JSON") from None
+            return status, None
 
     async def refresh(self) -> None:
         """Read everything again over REST: the hub's name and version, its inventory, the current state.
@@ -301,9 +408,20 @@ class NgApi:
             name, version = status.get("hub_name"), status.get("version")
             self.name = name if isinstance(name, str) and name else self.name
             self.fw_version = version if isinstance(version, str) and version else self.fw_version
+            self._take_capabilities(status)
         self.catalog = catalog_from_ng(inventory, activities)
         if isinstance(state, dict):
             self._apply_state(state, notify=False)
+
+    def _take_capabilities(self, hub: dict[str, Any]) -> None:
+        """docs/API.md 1.2 (and the snapshot's hub object, 10.14): a list of flags; none listed is none at all."""
+        caps = hub.get("capabilities")
+        self.capabilities = frozenset(c for c in caps if isinstance(c, str)) if isinstance(caps, list) else frozenset()
+
+    @property
+    def activity_keys_supported(self) -> bool:
+        """The hub can press a remote slot's keys for a client (docs/API.md 1.2, 4.12). ASSUMPTION H-NG-ACTIVITY-KEYS"""
+        return ACTIVITY_KEYS in self.capabilities
 
     async def _reload_catalog(self) -> None:
         try:
@@ -413,6 +531,8 @@ class NgApi:
             hub = doc.get("hub")
             if isinstance(hub, dict) and isinstance(hub.get("hub_name"), str) and hub["hub_name"]:
                 self.name = hub["hub_name"]
+            if isinstance(hub, dict) and "capabilities" in hub:
+                self._take_capabilities(hub)
             if isinstance(doc.get("activity_state"), dict):
                 self._apply_state(doc["activity_state"], notify=not quiet)
         elif kind == "activity_progress":
@@ -562,6 +682,71 @@ class NgApi:
                 errors.append(NgSendError(first, str(ack.get("code", "?")), str(ack.get("error") or "no reason given")))
                 break
         return errors
+
+    # --- activity keys (docs/API.md 4.12, 10.7f at tag v4.0.1) ----------------------------------
+    async def activity_keys(self, slot: int) -> list[str]:
+        """The keys remote slot ``slot``'s map runs now in the running activity, sorted (GET /api/activity-keys).
+
+        Only names that are key names (4.12) are kept. Raises NgKeyRefused with the hub's reason (``no_map``,
+        ``rf_unavailable``, ``invalid_slot``), NgAuthError on 401/403, NgError otherwise.
+        ASSUMPTION H-NG-ACTIVITY-KEYS
+        """
+        if slot not in range(1, 7):
+            raise ValueError(f"slot {slot} is not 1 to 6")
+        status, doc = await self._fetch(f"/api/activity-keys?slot={slot}")
+        if status != 200:
+            if isinstance(doc, dict) and doc.get("reason") is not None:
+                raise _key_refusal(status, doc)
+            raise NgError(f"/api/activity-keys answered HTTP {status}")
+        keys = doc.get("keys") if isinstance(doc, dict) else None
+        if not isinstance(keys, list):
+            raise NgError("/api/activity-keys answered without a list of keys")
+        return sorted({k for k in keys if isinstance(k, str) and KEY_NAME.fullmatch(k)})
+
+    async def press_activity_key(self, slot: int, button: str) -> KeyAnswer:
+        """One tap of ``button`` in remote slot ``slot``, looked up by the hub as the remote's key (10.7f).
+
+        Returns what the hub says it ran. Raises NgKeyRefused (4.12's reasons: every one but ``failed`` means
+        nothing ran), NgAuthError for a 401/403 ack, NgError when the hub didn't answer (then whether it ran is not
+        known). Taps only: a held key is never sent from here. ASSUMPTION H-NG-ACTIVITY-KEYS
+        """
+        if slot not in range(1, 7) or not KEY_NAME.fullmatch(button):
+            raise ValueError("not a slot and key name the hub takes")
+        ack = await self._request({"action": "activity_key", "slot": slot, "button": button, "cmdAction": "tap"})
+        if ack.get("ok") is not True:
+            code = ack.get("code")
+            if code in (401, 403):
+                self.auth_failed = code
+                raise NgAuthError(code)
+            raise _key_refusal(code if isinstance(code, int) else 0, ack)
+        return _key_answer(button, ack)
+
+    async def settle_key_transition(self, target: int, *, queued: bool = False) -> tuple[bool, str | None]:
+        """After a key started (``target``) or stopped (-1) an activity: wait for the hub to report it over.
+
+        The key's answer (4.12) is the start's own ack (10.4, 10.5), so from here it is start_activity's wait
+        without the request: (ok, message) once an activity_state settles. The transition may already be over, or
+        its first push may have come before the answer, unnamed (UNKNOWN_TARGET): then it is named now.
+        ASSUMPTION H-NG-ACTIVITY-KEYS, H-NG-START
+        """
+        if self.transition is None and self._activity == target:
+            return True, None
+        waiter = _Waiter(target, asyncio.get_running_loop().create_future(), acked=True, queued=queued)
+        waiter.seen_transition = self.transition is not None
+        self._waiters.append(waiter)
+        self._own = target
+        if self.transition == UNKNOWN_TARGET and target != POWER_OFF_ID:
+            self.transition = target
+            _call(getattr(self.callbacks, "new_activity_starting", None), (target, self._activity_name(target)))
+        try:
+            if not waiter.seen_transition and not queued:
+                with contextlib.suppress(NgError):  # nothing pushed yet: ask once, as start_activity does
+                    await self._request({"action": "get_state"})
+            return await waiter.future
+        finally:
+            self._waiters.remove(waiter)
+            if self._own == target:
+                self._own = None
 
     # --- shutdown ---------------------------------------------------------------------------
     async def _shut(self) -> None:

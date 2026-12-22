@@ -49,9 +49,9 @@ from pydantic import Field
 from typing_extensions import TypedDict
 
 from . import __version__
-from .catalog import Catalog, Command
+from .catalog import HUB_RESOLVED, Catalog, Command, norm
 from .channels import SEPARATORS, looks_like_number, number_problem
-from .client import HarmonyError, HubClient, Outcome, SleepTimerInfo, Status
+from .client import POWER_OFF_KEY_REFUSAL, HarmonyError, HubClient, Outcome, SleepTimerInfo, Status
 from .config import Settings, config_dir, load_settings
 from .export import ActivityDescription, describe_activity
 from .feedback import DESCRIPTION as FEEDBACK_DESCRIPTION
@@ -69,6 +69,7 @@ from .limits import (
 )
 from .logsafe import redact
 from .lookup import unknown_with_suggestions
+from .ng_client import POWER_OFF_KEY
 from .remote import request_state_security, tier
 from .tools import ACT, ACT_IDEMPOTENT, READ_ONLY, trim_tools
 
@@ -225,11 +226,25 @@ def _commands_view(catalog: Catalog, commands: tuple[Command, ...]) -> list[Comm
 
 
 def _result(h: HubClient, o: Outcome, done: str, unchanged: str) -> ActionResult:
+    # o.note is what only the hub could say: on Harmony-NG, what a key pressed through its key map turned out to do.
+    note = f". {o.note}" if o.note else ""
     if o.dry_run:
-        return {"hub": h.name, "outcome": "dry_run", "detail": f"DRY RUN, nothing sent: would {done}", "sent": o.sent}
+        detail = f"DRY RUN, nothing sent: would {done}{note}"
+        return {"hub": h.name, "outcome": "dry_run", "detail": detail, "sent": o.sent}
     if o.changed:
-        return {"hub": h.name, "outcome": "done", "detail": done[0].upper() + done[1:], "sent": o.sent}
+        return {"hub": h.name, "outcome": "done", "detail": done[0].upper() + done[1:] + note, "sent": o.sent}
     return {"hub": h.name, "outcome": "unchanged", "detail": unchanged, "sent": []}
+
+
+def _through_key_map(pool: tuple[Command, ...]) -> bool:
+    """The pool is a Harmony-NG hub's activity keys (HubClient.activity_keys): the hub resolves each one."""
+    return bool(pool) and all(c.device_id == HUB_RESOLVED for c in pool)
+
+
+def _refuse_off_key(command: str) -> None:
+    """The remote's Off key is never pressed through the key map: powering off is harmony_power_off's."""
+    if norm(command) == norm(POWER_OFF_KEY):
+        raise HarmonyError(POWER_OFF_KEY_REFUSAL)
 
 
 # --- reads ------------------------------------------------------------------------------
@@ -246,9 +261,9 @@ async def harmony_get_status() -> HubsStatus:
     check here after the time has passed.
 
     backend is how this server talks to the hub: "stock" (Logitech's protocol) or "harmony-ng" (open firmware, through
-    its own API). On a harmony-ng hub, name the device for buttons: its activities don't route them. problem, when not
-    null, says why a hub can't be used and what the user can do (a missing or refused token): pass it on rather than
-    retrying.
+    its own API). On a harmony-ng hub, buttons without a device go through the hub's own key map (where its firmware
+    offers that), and the result says what the key did. problem, when not null, says why a hub can't be used and what
+    the user can do (a missing or refused token): pass it on rather than retrying.
     """
     r = await ready_hubs()
     status: HubsStatus = {"dry_run": r.settings.dry_run, "hubs": [h.snapshot() for h in r.hubs]}
@@ -301,9 +316,12 @@ async def harmony_list_commands(target: Target = None, hub: Hub = None) -> Comma
     """List the commands harmony_send_command accepts for an activity or device (default: the running activity).
 
     Each entry says which device actually receives it. Activities expose the buttons they route; devices
-    expose everything they know.
+    expose everything they know. On a Harmony-NG hub the running activity's entries are the keys of the hub's own key
+    map, with device 'resolved by the hub when pressed': which device gets each one is known only once pressed.
     """
-    h, source, commands = (await ready_hubs()).commands_for(target, hub)
+    h, source, commands = await (await ready_hubs()).commands_for(target, hub)
+    if _through_key_map(commands):
+        source += f" (keys of remote slot {h.hub.remote_slot}'s key map)"
     return {"hub": h.name, "source": source, "commands": _commands_view(h.catalog, commands)}
 
 
@@ -381,14 +399,22 @@ async def harmony_send_command(
 
     Without device, the running activity decides which device gets it. Names come from harmony_list_commands;
     there is no way to send a raw IR code. Rapid repeated calls are rate-limited per hub.
+
+    On a Harmony-NG hub, without device the hub's own key map decides, and a key there may be bound to more than a
+    device command (an activity start or stop, Help, a sleep timer): the result's detail says what the hub did, and
+    nothing after such a key is pressed. Keys there are taps only.
     """
     r = await ready_hubs()
     if device is None:
         h, act = r.running(hub)
-        pool, where = r.activity_buttons(h, act), f"activity {act.name}"
+        pool, where = await r.buttons(h, act, f"send {command}"), f"activity {act.name}"
     else:
         h, dev = r.device(device, hub)
         pool, where = dev.commands, f"device {dev.name}"
+    keys = _through_key_map(pool)
+    if keys:
+        _refuse_off_key(command)
+        where += f" (remote slot {h.hub.remote_slot}'s key map)"
     cmd = Catalog.find_command(pool, command)
     if cmd is None:
         raise HarmonyError(
@@ -400,6 +426,8 @@ async def harmony_send_command(
             )
         )
     outcome = await h.send(cmd, repeat=repeat, hold_ms=hold_ms, delay_ms=delay_ms)
+    if keys:
+        return _result(h, outcome, f"press {cmd.name} x{repeat} through {h.name}'s key map", "")
     target = h.catalog.device_name(cmd.device_id)
     return _result(h, outcome, f"send {cmd.name} x{repeat} to {target} on {h.name}", "")
 
@@ -475,17 +503,29 @@ async def harmony_set_sleep_timer(
 SELECT_BUTTONS = ("OK", "Select", "Enter")
 
 
+# The keys of a remote's number pad on a Harmony-NG key map (Harmony-NG's docs/API.md 4.12, 7.6): Number0 to Number9,
+# NumberPlus (whose aliases on the activity's number-pad device are "-", "." and "Dash") and NumberEnter.
+# ASSUMPTION H-NG-ACTIVITY-KEYS
+KEY_SEPARATOR = "NumberPlus"
+KEY_ENTER = "NumberEnter"
+
+
 def _digit_buttons(pool: tuple[Command, ...], number: str) -> tuple[list[Command], list[str]]:
     """The presses for `number` and what the pool lacks to type it: ([commands], [missing, ...]).
 
     A separator the pool doesn't have falls back to the other one: the "-" and "." on a remote both mean
     "the sub-channel comes next", and which one a TV has varies (the Bedroom TV has only "-"). Resolving
-    every press before sending any is what keeps a number from being half-typed.
+    every press before sending any is what keeps a number from being half-typed. A Harmony-NG key map's pool
+    names the remote's number keys instead (Number7, NumberPlus for either separator).
     """
+    keys = _through_key_map(pool)
     presses: list[Command] = []
     missing: list[str] = []
     for ch in number:
-        wanted = [ch] if ch not in SEPARATORS else [ch, *(x for x in SEPARATORS if x != ch)]
+        if keys:
+            wanted = [KEY_SEPARATOR if ch in SEPARATORS else f"Number{ch}"]
+        else:
+            wanted = [ch] if ch not in SEPARATORS else [ch, *(x for x in SEPARATORS if x != ch)]
         cmd = next((c for w in wanted if (c := Catalog.find_command(pool, w)) is not None), None)
         if cmd is None:
             if ch in SEPARATORS:
@@ -522,7 +562,8 @@ async def harmony_tune_channel(
     The digits go out as one sequence, refused whole if the hub is busy or rate-limited. Without device they go
     through the running activity, which must route the digit buttons to the tuner (an activity that doesn't says
     so; name a device that has them). Set enter=True only if the box waits for a confirm press. This presses
-    buttons like harmony_send_command does; it does not use the hub's own change-channel command.
+    buttons like harmony_send_command does; it does not use the hub's own change-channel command. On a Harmony-NG hub,
+    without device the digits are the remote's number keys (Number0-Number9, NumberEnter) in the hub's key map.
     """
     r = await ready_hubs()
     text = channel.strip()
@@ -536,10 +577,13 @@ async def harmony_tune_channel(
         hub = fav_hub.name  # a favorite belongs to one hub, so that's the hub the call is about
     if device is None:
         h, act = r.running(hub)
-        pool, where = r.activity_buttons(h, act), f"activity {act.name}"
+        pool, where = await r.buttons(h, act, f"tune {number}"), f"activity {act.name}"
     else:
         h, dev = r.device(device, hub)
         pool, where = dev.commands, f"device {dev.name}"
+    keys = _through_key_map(pool)
+    if keys:
+        where += f" (remote slot {h.hub.remote_slot}'s key map)"
     # ASSUMPTION H-DIGITS: the digit commands are named 0-9 (and '-' or '.'), and pressing them tunes.
     presses, missing = _digit_buttons(pool, number)
     if missing:
@@ -555,7 +599,17 @@ async def harmony_tune_channel(
             f"{where} on {h.name} has no {', '.join(missing)} button, which channel {number} needs. {instead}"
         )
     pressed = [c.name for c in presses]
-    if enter:
+    if enter and keys:
+        # The number pad's own Enter: the hub sends it where it sends the digits (the activity's numpadDevice).
+        select = Catalog.find_command(pool, KEY_ENTER)
+        if select is None:
+            raise HarmonyError(
+                f"{where} on {h.name} has no {KEY_ENTER} key. Call again without enter, or name the device that gets "
+                "the digits (device=...)."
+            )
+        presses.append(select)
+        pressed.append(select.name)
+    elif enter:
         target = presses[-1].device_id
         same = tuple(c for c in pool if c.device_id == target)
         select = next((c for w in SELECT_BUTTONS if (c := Catalog.find_command(same, w)) is not None), None)
@@ -569,7 +623,8 @@ async def harmony_tune_channel(
         pressed.append(select.name)
     outcome = await h.send_sequence(presses, f"tune {number}")
     named = f" ({favorite_name})" if favorite_name else ""
-    done = f"tune {h.name} to channel {number}{named} by pressing {', '.join(pressed)}"
+    how = f" through {h.name}'s key map" if keys else ""
+    done = f"tune {h.name} to channel {number}{named} by pressing {', '.join(pressed)}{how}"
     return _result(h, outcome, done, "")
 
 

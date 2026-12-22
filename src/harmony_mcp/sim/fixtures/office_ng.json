@@ -1,5 +1,5 @@
 {
- "_comment": "Hand-built in the shape of Harmony-NG's GET /api/inventory (devices) and GET /api/activities (activities), docs/API.md 3.1 and 4.1 at tag v4.0.0. NOT recorded from a hub; see assumption H-NG-INVENTORY. Every keyCode and raw is a placeholder, not an IR code: the client never reads them. Watch Shield and Listen to Music share their names with the stock fixtures on purpose (multi-hub ambiguity). Replace with a real hub's answers once one is converted (HARDWARE_VALIDATION step 15).",
+ "_comment": "Hand-built in the shape of Harmony-NG's GET /api/inventory (devices) and GET /api/activities (activities), docs/API.md 3.1 and 4.1 at tag v4.0.0. NOT recorded from a hub; see assumption H-NG-INVENTORY. Every keyCode and raw is a placeholder, not an IR code: the client never reads them. Watch Shield and Listen to Music share their names with the stock fixtures on purpose (multi-hub ambiguity). remote_maps is slot 1's key map in the shape of docs/API.md 7.6 at tag v4.0.1 (remote_slot<N>_map.json), which the fake hub looks keys up in for the activity keys routes (4.12); its activity_start, activity_stop and help bindings are spelled as this fake reads them (7.6 names device_cmd, layer_toggle and sleep_timer only), and nothing in the client reads a map. Replace with a real hub's answers once one is converted (HARDWARE_VALIDATION step 15).",
  "hub": {
   "hub_name": "Office",
   "hub_id": "20140101120000-000001"
@@ -387,5 +387,163 @@
     }
    ]
   }
- ]
+ ],
+ "remote_maps": {
+  "1": {
+   "activities": {
+    "-1": {
+     "Green": {
+      "action": "activity_start",
+      "activity": "3"
+     }
+    },
+    "1": {
+     "numpadDevice": "3",
+     "VolumeUp": {
+      "action": "device_cmd",
+      "deviceId": "5",
+      "command": "VolumeUp"
+     },
+     "VolumeDown": {
+      "action": "device_cmd",
+      "deviceId": "5",
+      "command": "VolumeDown"
+     },
+     "VolumeMute": {
+      "action": "device_cmd",
+      "deviceId": "5",
+      "command": "Mute"
+     },
+     "ChannelUp": {
+      "action": "device_cmd",
+      "deviceId": "3",
+      "command": "ChannelUp"
+     },
+     "ChannelDown": {
+      "action": "device_cmd",
+      "deviceId": "3",
+      "command": "ChannelDown"
+     },
+     "Select": {
+      "action": "device_cmd",
+      "deviceId": "3",
+      "command": "OK"
+     },
+     "Red": {
+      "action": "activity_start",
+      "activity": "2"
+     },
+     "Blue": {
+      "action": "activity_stop"
+     },
+     "Yellow": {
+      "action": "sleep_timer",
+      "minutes": 30
+     },
+     "Info": {
+      "action": "help"
+     },
+     "Guide": {
+      "action": "layer_toggle",
+      "on": {
+       "deviceId": "3",
+       "command": "InputHdmi1"
+      },
+      "off": {
+       "deviceId": "3",
+       "command": "InputHdmi2"
+      }
+     }
+    },
+    "2": {
+     "VolumeUp": {
+      "action": "device_cmd",
+      "deviceId": "5",
+      "command": "VolumeUp"
+     },
+     "VolumeDown": {
+      "action": "device_cmd",
+      "deviceId": "5",
+      "command": "VolumeDown"
+     },
+     "VolumeMute": {
+      "action": "device_cmd",
+      "deviceId": "5",
+      "command": "Mute"
+     },
+     "DirectionUp": {
+      "action": "device_cmd",
+      "deviceId": "4",
+      "command": "DirectionUp"
+     },
+     "DirectionDown": {
+      "action": "device_cmd",
+      "deviceId": "4",
+      "command": "DirectionDown"
+     },
+     "DirectionLeft": {
+      "action": "device_cmd",
+      "deviceId": "4",
+      "command": "DirectionLeft"
+     },
+     "DirectionRight": {
+      "action": "device_cmd",
+      "deviceId": "4",
+      "command": "DirectionRight"
+     },
+     "Select": {
+      "action": "device_cmd",
+      "deviceId": "4",
+      "command": "Select"
+     },
+     "Back": {
+      "action": "device_cmd",
+      "deviceId": "4",
+      "command": "Back"
+     },
+     "Play": {
+      "action": "device_cmd",
+      "deviceId": "4",
+      "command": "Play"
+     },
+     "Pause": {
+      "action": "device_cmd",
+      "deviceId": "4",
+      "command": "Pause"
+     }
+    },
+    "3": {
+     "VolumeUp": {
+      "action": "device_cmd",
+      "deviceId": "5",
+      "command": "VolumeUp"
+     },
+     "VolumeDown": {
+      "action": "device_cmd",
+      "deviceId": "5",
+      "command": "VolumeDown"
+     },
+     "VolumeMute": {
+      "action": "device_cmd",
+      "deviceId": "5",
+      "command": "Mute"
+     }
+    }
+   },
+   "layers": {
+    "1": {
+     "VolumeUp": {
+      "action": "device_cmd",
+      "deviceId": "3",
+      "command": "VolumeUp"
+     },
+     "VolumeDown": {
+      "action": "device_cmd",
+      "deviceId": "3",
+      "command": "VolumeDown"
+     }
+    }
+   }
+  }
+ }
 }

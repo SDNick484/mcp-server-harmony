@@ -49,7 +49,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from typing_extensions import TypedDict
 
 from . import firmware
-from .catalog import POWER_OFF_ID, Activity, Catalog, Command, norm
+from .catalog import HUB_RESOLVED, POWER_OFF_ID, Activity, Catalog, Command, norm
 from .config import HubSettings, Protocol
 from .firmware import NG_PORT, Firmware
 from .history import History, Source
@@ -70,7 +70,7 @@ from .limits import (
     VOLUME_UP_WINDOW,
 )
 from .logsafe import mask_ip
-from .ng_client import UNKNOWN_TARGET, NgApi, NgAuthError, NgError
+from .ng_client import POWER_OFF_KEY, UNKNOWN_TARGET, KeyAnswer, NgApi, NgAuthError, NgError, NgKeyRefused
 from .ratelimit import TokenBucket, WindowLimit, refusal
 from .tasks import spawn_task, stop_task
 
@@ -146,11 +146,33 @@ class _SleepTimer:
 
 @dataclass(frozen=True)
 class Outcome:
-    """What a write did. ``sent`` describes each protocol frame (sent, or that would be in dry-run)."""
+    """What a write did. ``sent`` describes each protocol frame (sent, or that would be in dry-run).
+
+    ``note``: a sentence the tool adds to its result, for what only the hub could say: on a Harmony-NG hub, what a
+    key pressed through its key map turned out to do (a device command, or an activity start, Help, ...).
+    """
 
     changed: bool
     dry_run: bool = False
     sent: list[str] = field(default_factory=list)
+    note: str = ""
+
+
+# Harmony-NG activity keys (HubClient.activity_keys): the group a key is listed under, and what a press of the Off
+# key, a dry run, and the presses before a failure say.
+KEY_GROUP = "activity key"
+POWER_OFF_KEY_REFUSAL = (
+    f"{POWER_OFF_KEY} is the remote's Off key: it powers the activity off, which is harmony_power_off's job, with its "
+    "own rules. Nothing was sent; use harmony_power_off."
+)
+KEY_DRY_RUN_NOTE = (
+    "The hub's key map picks the device when a key is pressed; a key bound to an activity start or stop, Help, or a "
+    "sleep timer would do that instead."
+)
+
+
+def _sent_before(done: list[str]) -> str:
+    return f" The presses before it were sent ({len(done)})." if done else ""
 
 
 # Builds the library's API object. Normally HarmonyAPI itself; tests pass a fake.
@@ -252,6 +274,10 @@ class HubClient:
         # change to that activity during the wait is ours; any other push is from elsewhere. Set rather
         # than compared afterwards, so it doesn't matter whether the push or the reply arrives first.
         self._own_target: int | None = None
+        # >0 while a key press of ours (Harmony-NG activity keys) waits for its answer. A key can start or stop an
+        # activity, and which one is known only from the answer, so an activity change pushed before the answer
+        # arrives is taken as ours too (a transition that both began and ended within one round trip).
+        self._key_in_flight = 0
         # >0 while state is being re-read (after a reconnect, or by ping): a change found then happened
         # at an unknown time, so its record says it was noticed late.
         self._noticing = 0
@@ -656,7 +682,8 @@ class HubClient:
         # a power off, as activity -1.
         # Ours if it is the activity a start/power off of ours is waiting on; otherwise someone else's
         # (the remote, the Harmony app, Home Assistant): the push doesn't say who asked.
-        source: Source = "this_server" if activity[0] == self._own_target else "elsewhere"
+        ours = activity[0] == self._own_target or self._key_in_flight > 0
+        source: Source = "this_server" if ours else "elsewhere"
         self._set_activity(activity[0], source=source)
         self.starting_id = None
         self._drop_timer_if_off()
@@ -845,6 +872,9 @@ class HubClient:
                 f"That would take {total:.1f}s ({repeat} x {hold_ms} ms held, {gap_ms} ms apart); the limit is "
                 f"{MAX_CALL_SECONDS:.0f}s per call. Use fewer repeats or a shorter hold."
             )
+        key = command.device_id == HUB_RESOLVED
+        if key:
+            self._key_checks([command], hold_ms)
         volume_up = norm(command.name) in VOLUME_UP_NAMES
         if volume_up:
             self._limit_volume_up(command.name, repeat, hold_ms)
@@ -854,6 +884,8 @@ class HubClient:
             if volume_up:
                 self.volume_up_window.refund(repeat)  # nothing was sent, so nothing got louder
             raise
+        if key:
+            return await self._press_keys(api, [command] * repeat, gap_ms / 1000)
         device = self.catalog.device_name(command.device_id)
         held = f", held {hold_ms} ms" if hold_ms else ""
         sent = [f"{self._press_frame(api)} {device}/{command.name}{held}"] * repeat
@@ -988,8 +1020,15 @@ class HubClient:
         api = self._require_idle(what)
         if not 1 <= len(commands) <= MAX_SEQUENCE:
             raise HarmonyError(f"A sequence is 1-{MAX_SEQUENCE} presses, not {len(commands)}.")
+        keys = [c.device_id == HUB_RESOLVED for c in commands]
+        if any(keys):
+            if not all(keys):  # the tools never mix them: one call goes through the key map, or to devices
+                raise HarmonyError(f"{what}: keys of the hub's key map can't be mixed with device commands.")
+            self._key_checks(commands, 0)
         # Charge before the dry-run check, like send(): a dry run shows the limit a real call would hit.
         self._limit(self.press_bucket, len(commands), what)
+        if any(keys):
+            return await self._press_keys(api, list(commands), self.sequence_gap)
         frame = self._press_frame(api)
         sent = [f"{frame} {self.catalog.device_name(c.device_id)}/{c.name}" for c in commands]
         if self.dry_run:
@@ -1009,6 +1048,256 @@ class HubClient:
                 f"{what}: {e.msg} (code {e.code}). The presses before it were sent."
             )
         return Outcome(changed=True, sent=sent)
+
+    # --- Harmony-NG activity keys (ng_client.py; Harmony-NG's docs/API.md 4.12) -------------------------
+    # "Through the running activity" on a Harmony-NG hub: its activities route no buttons, but its firmware can look a
+    # key up in a remote slot's key map, as the remote does, and press it for us. The hub resolves the key, never this
+    # server, so nothing is guessed. The catch: a key can be bound to more than a device command (an activity start
+    # or stop, Help, a sleep timer, a layer toggle), and the key list carries names only, so what a key does is known
+    # only from the hub's answer. Hence the rules below: such a key goes through every guard a press has, plus the
+    # activity limit (it may change the activity); the first answer that is not a device command ends the call; an
+    # activity change is waited for and recorded once, through _set_activity; and the result says what the hub did.
+    @property
+    def activity_keys_supported(self) -> bool:
+        """A Harmony-NG hub whose firmware presses a remote slot's keys for a client (the ``activity_keys`` flag)."""
+        return isinstance(self._api, NgApi) and self._api.activity_keys_supported
+
+    async def activity_keys(self, doing: str | None = None) -> tuple[Command, ...]:
+        """The keys this hub's remote slot runs now in the running activity: the allow-list of that path.
+
+        Each is a Command whose device is HUB_RESOLVED (the hub picks the device when it is pressed), in the hub's
+        order. The Off key, PowerOffActivity, is left out: powering off is harmony_power_off's, with its own tier.
+        ``doing``: a press follows, so a busy hub is refused first, as the press would be. ASSUMPTION H-NG-ACTIVITY-KEYS
+        """
+        api = self._require_idle(doing) if doing else self._require()
+        if not isinstance(api, NgApi):
+            raise HarmonyError(f"{self.name} has no Harmony-NG key map to read.")
+        try:
+            names = await api.activity_keys(self.hub.remote_slot)
+        except NgAuthError as exc:
+            raise HarmonyError(self.problem or firmware.token_refused(self.name, exc.status)) from None
+        except NgKeyRefused as exc:
+            raise HarmonyError(self._key_refusal(exc, None, None)) from None
+        except NgError as exc:
+            raise HarmonyError(
+                f"{self.name}: couldn't read the keys of remote slot {self.hub.remote_slot}: {exc}"
+            ) from None
+        return tuple(Command(n, n, HUB_RESOLVED, KEY_GROUP) for n in names if n != POWER_OFF_KEY)
+
+    def _key_checks(self, keys: Sequence[Command], hold_ms: int) -> None:
+        """What a press through the key map needs on top of every press's guards; checked before anything is charged."""
+        first = keys[0].name
+        if hold_ms:
+            raise HarmonyError(
+                f"{first} can't be held through {self.name}'s key map: this server only taps keys there. Name the "
+                "device (device=...) to hold a press."
+            )
+        if any(k.name == POWER_OFF_KEY for k in keys):
+            raise HarmonyError(POWER_OFF_KEY_REFUSAL)
+        # A key may turn out to start or stop an activity, which the activity limit is for (a TV's power relay), so
+        # it is refused while that limit has nothing left; a key that did change the activity takes its token.
+        wait = self.activity_bucket.take(1)
+        if wait:
+            raise HarmonyError(
+                refusal(
+                    f"press {first} through the key map (a key there can start or stop an activity)",
+                    wait,
+                    device=self.name,
+                )
+            )
+        self.activity_bucket.refund(1)
+
+    def _key_refusal(self, exc: NgKeyRefused, key: str | None, bound: list[str] | None) -> str:
+        """The hub's refusal (docs/API.md 4.12) as one sentence for the user, and what they can do."""
+        slot = self.hub.remote_slot
+        what = key or "a key"
+        if exc.reason == "no_map":
+            return (
+                f"{self.name}'s remote slot {slot} has no key map (no remote is paired there and no map is saved for "
+                f"it), so the hub can't say which device gets {what}: nothing was sent. Name the device (device=...), "
+                'which still works, or set "remote_slot" for this hub in config.json to a slot that has a map.'
+            )
+        if exc.reason == "no_activity":
+            return (
+                f"No activity is running on {self.name}, and its key map binds {what} to nothing outside one: nothing "
+                "was sent. Start an activity first, or name the device (device=...)."
+            )
+        if exc.reason == "unbound":
+            keys = ", ".join(bound) if bound else "none that could be read"
+            return (
+                f"{what} runs nothing in {self._name(self.activity_id)} in {self.name}'s key map (remote slot {slot}): "
+                f"nothing was sent. The keys bound now: {keys}."
+            )
+        if exc.reason == "rf_unavailable":
+            return (
+                f"{self.name}'s remote service (hub_rf) isn't running, so the hub can't look keys up: nothing was "
+                "sent. Name the device (device=...), or try again once the hub has it running."
+            )
+        if exc.reason == "failed":
+            return (
+                f"{self.name} pressed {what}, but what its key map binds it to was refused or failed: {exc.error} "
+                f"(code {exc.status}). Check harmony_get_status before trying again."
+            )
+        if exc.reason in ("invalid_slot", "bad_request"):
+            return (
+                f"{self.name} refused {what} for remote slot {slot} ({exc.reason}): nothing was sent. Name the device "
+                "(device=...) instead."
+            )
+        return (
+            f"{self.name} refused {what} through its key map with an answer this server doesn't know (HTTP "
+            f"{exc.status}). Check harmony_get_status before trying again, or name the device (device=...)."
+        )
+
+    async def _press_keys(self, api: Any, keys: list[Command], gap: float) -> Outcome:
+        """Tap each key in turn through the hub's key map (docs/API.md 10.7f), after send()'s or send_sequence()'s
+        guards. The first key that isn't a device command ends the call: what follows was meant for the activity
+        that was running, and the hub may now be switching."""
+        slot = self.hub.remote_slot
+        sent = [f"activity_key slot={slot} {k.name}" for k in keys]
+        if self.dry_run:
+            log.info("[dry-run] %s: would send %s", self.name, ", ".join(sent))
+            return Outcome(changed=False, dry_run=True, sent=sent, note=KEY_DRY_RUN_NOTE)
+        done: list[str] = []
+        targets: list[str] = []
+        for i, key in enumerate(keys):
+            if i:
+                await asyncio.sleep(gap)
+            self._key_in_flight += 1
+            try:
+                answer = await api.press_activity_key(slot, key.name)
+            except NgAuthError as exc:
+                why = self.problem or firmware.token_refused(self.name, exc.status)
+                raise HarmonyError(why + _sent_before(done)) from None
+            except NgKeyRefused as exc:
+                bound = await self._bound_keys(api, key.name) if exc.reason == "unbound" else None
+                raise HarmonyError(self._key_refusal(exc, key.name, bound) + _sent_before(done)) from None
+            except NgError as exc:
+                raise HarmonyError(
+                    f"{self.name}: no answer to {key.name} ({exc}), so whether the hub pressed it is not known; check "
+                    "harmony_get_status." + _sent_before(done)
+                ) from None
+            finally:
+                self._key_in_flight -= 1
+            if answer.kind != "command":
+                return await self._key_did(api, answer, done, len(keys) - i - 1)
+            target = "a device"
+            if answer.device_id is not None and answer.command:
+                target = f"{self.catalog.device_name(answer.device_id)}/{answer.command}"
+            done.append(f"activity_key slot={slot} {key.name}: {target}")
+            if target not in targets:
+                targets.append(target)
+        return Outcome(changed=True, sent=done, note=f"The hub's key map sent it as {', '.join(targets)}.")
+
+    async def _bound_keys(self, api: NgApi, refused: str) -> list[str] | None:
+        """For an ``unbound`` refusal: the keys bound now, read again (the map or the layer changed since)."""
+        try:
+            names = await api.activity_keys(self.hub.remote_slot)
+        except (NgError, NgAuthError, NgKeyRefused):
+            return None
+        return [n for n in names if n not in (refused, POWER_OFF_KEY)]
+
+    async def _key_did(self, api: NgApi, answer: KeyAnswer, done: list[str], left: int) -> Outcome:
+        """A key that was not a device command: say plainly what the hub did, and wait out an activity change."""
+        slot, key = self.hub.remote_slot, answer.button
+        rest = (
+            f" The {left} press{'es' if left != 1 else ''} after it {'were' if left != 1 else 'was'} not sent."
+            if left
+            else ""
+        )
+        before = self._name(self.activity_id)
+        bound = f"{key} is bound to {{}} in {self.name}'s key map (remote slot {slot}), not to a device command"
+        if answer.kind in ("activity_start", "activity_stop"):
+            stop = answer.kind == "activity_stop"
+            target = POWER_OFF_ID if stop else answer.activity
+            if target is None:
+                done.append(f"activity_key slot={slot} {key}: activity_start")
+                note = bound.format("an activity start") + ", and the hub didn't say which: check harmony_get_status."
+                return Outcome(changed=True, sent=done, note=note + rest)
+            what = "power off" if stop else f"start {self._name(target)}"
+            done.append(
+                f"activity_key slot={slot} {key}: {'activity_stop' if stop else f'activity_start {self._name(target)}'}"
+            )
+            self.activity_bucket.take(1)  # an activity change: it counts against that limit too (after the fact)
+            await self._settle_key(api, key, target, what, queued=answer.state == "queued")
+            if stop:
+                note = bound.format("the activity's power off") + f": {self.name} turned {before} off."
+            else:
+                note = (
+                    bound.format("an activity start") + f": {self.name} switched from {before} to {self._name(target)}."
+                )
+            return Outcome(changed=True, sent=done, note=note + rest)
+        done.append(f"activity_key slot={slot} {key}: {answer.kind}")
+        if answer.kind == "help":
+            asks = ""
+            if answer.devices:
+                names = ", ".join(answer.devices)
+                verb = "is" if len(answer.devices) == 1 else "are"
+                asks = f", and asks whether {names} {verb} on: answer on the remote or in Harmony-NG's web UI"
+            note = bound.format("Help") + f": the hub sent {before}'s commands again (power toggles aside){asks}."
+        elif answer.kind == "sleep_timer":
+            if answer.minutes:
+                note = bound.format("the hub's own sleep timer") + (
+                    f": {self.name} will power {before} off in {answer.minutes} minutes. That timer is the hub's, not "
+                    "harmony_set_sleep_timer's: harmony_get_status doesn't show it, starting or stopping an activity "
+                    "ends it, and Harmony-NG's web UI can cancel it."
+                )
+            elif answer.minutes == 0:
+                note = (
+                    bound.format("the hub's own sleep timer")
+                    + ": it cancelled that timer (not one set with harmony_set_sleep_timer)."
+                )
+            else:
+                note = (
+                    bound.format("the hub's own sleep timer")
+                    + ", and the hub didn't say for how long: see Harmony-NG's web UI."
+                )
+        elif answer.kind == "layer":
+            state = "on or off" if answer.layer_on is None else "on" if answer.layer_on else "off"
+            note = bound.format("a layer toggle") + (
+                f": it turned remote slot {slot}'s key layer {state} and sent what that binds, so other keys may now "
+                f"reach other devices. harmony_list_commands shows the keys now; {key} again turns it back."
+            )
+        elif answer.kind == "none":
+            note = (
+                f"The hub sent nothing for {key}: its key map binds it, but it does nothing during an activity "
+                "switch. Press it again once the switch is done."
+            )
+        else:
+            note = (
+                f"The hub answered that {key} did something other than a device command, of a kind this server "
+                "doesn't know. Check harmony_get_status."
+            )
+        return Outcome(changed=True, sent=done, note=note + rest)
+
+    async def _settle_key(self, api: NgApi, key: str, target: int, what: str, *, queued: bool) -> None:
+        """Wait for an activity change a key began, as _run_activity waits for its own; record it once."""
+        self._runs += 1
+        run = self._runs
+        self._own_target = target
+        try:
+            async with asyncio.timeout(self.activity_timeout):
+                ok, msg = await api.settle_key_transition(target, queued=queued)
+        except TimeoutError as exc:
+            raise HarmonyError(
+                f"{key} on {self.name} began '{what}' (its key map binds it so), which didn't finish within "
+                f"{self.activity_timeout:.0f}s. It may still be running; check get_status before trying again."
+            ) from exc
+        finally:
+            if run == self._runs:
+                self._own_target = None
+        if run != self._runs:
+            raise HarmonyError(
+                f"{key} on {self.name} began '{what}', which a later power off interrupted; check get_status."
+            )
+        if not ok:
+            raise HarmonyError(
+                f"{key} on {self.name} began '{what}' (its key map binds it so), but {msg}; check get_status."
+            )
+        # The pushed state has normally recorded it already (as ours: _own_target, or _key_in_flight before the
+        # answer); History drops the repeat, so this records it only if the push hasn't, and never twice.
+        self._set_activity(target, source="this_server")
+        self.starting_id = None
+        self._drop_timer_if_off()
 
     @staticmethod
     def _press_frame(api: Any) -> str:

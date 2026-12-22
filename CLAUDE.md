@@ -15,8 +15,9 @@ explain the reasoning behind non-obvious changes instead of only making them.
   names, `protocol`, `port` and `ng_port` (simulator only), dry-run; per hub `backend` (`auto`|`stock`|`harmony-ng`)
   and `token` (Harmony-NG's personal access token: only from `config.json`, never argv or env; `repr=False`; its value
   and the `pat_`/`hht_` shape registered with logsafe's custom patterns, which needs no change to the synced file;
-  a problem never echoes it; a readable-by-others `config.json` with a token is a problem); validated into
-  `Settings.problems`. `save_hub` keeps every key of a hub's entry but `name` as written, and writes 0600
+  a problem never echoes it; a readable-by-others `config.json` with a token is a problem), and `remote_slot` (1 to 6,
+  default 1: the Harmony-NG key map a press without a device uses); validated into `Settings.problems`. `save_hub`
+  keeps every key of a hub's entry but `name` as written, and writes 0600
 - `src/harmony_mcp/catalog.py`: the hub's config parsed into `Activity`/`Device`/`Command`;
   this is the allow-list. Pure data, no I/O. `Catalog.origin` is `harmony-ng` for one built from Harmony-NG's
   inventory (`ng_client.catalog_from_ng`): no activity buttons, no fixit, `Activity.device_ids` instead
@@ -34,7 +35,10 @@ explain the reasoning behind non-obvious changes instead of only making them.
   `NgAuthError` and never retried. `_apply_state` is the one place pushed/re-read state lands; `_Waiter` is one start
   of ours waiting for its settle (refuses only after its ack, and ignores settles while queued). `_frames` turns
   aioharmony's press list into send_command frames. `UNKNOWN_TARGET` (-2) is a start begun elsewhere before the hub
-  named it. Every wire claim is an `H-NG-*` assumption
+  named it. Activity keys (docs/API.md 4.12 at v4.0.1, only with the `activity_keys` capability from `/api/status`):
+  `activity_keys(slot)` (the GET, key names only), `press_activity_key(slot, button)` (one `tap` over the WebSocket,
+  returning a `KeyAnswer`: what the hub ran), `NgKeyRefused` (4.12's reasons), `settle_key_transition` (a key's
+  activity change, waited for like a start). Every wire claim is an `H-NG-*` assumption
 - `src/harmony_mcp/client.py`: `HubClient`, one hub's long-lived connection plus pushed-state cache;
   re-reads state after a reconnect; `_connect_forever` restarts a crashed connection cycle with backoff;
   `ping()` is an active round trip (stock: a full `refresh_info_from_hub`, so not for every request; Harmony-NG: one WebSocket ping);
@@ -52,11 +56,18 @@ explain the reasoning behind non-obvious changes instead of only making them.
   `isinstance(api, NgApi)` branches are only where the catalog comes from (`_catalog_of`), how state is re-read
   (`ping`, `_resync`), `starting_id` after a read (`api.transition`), and the `sent` wording. One `HubClient` per
   hub for its whole life, on purpose: an `auto` hub can change backend while running, and the timer and history
-  must not move between objects
+  must not move between objects. A `HUB_RESOLVED` Command (a Harmony-NG activity key) goes through `send`/
+  `send_sequence` like any press, then `_press_keys` instead of `send_commands`: taps only, refused while the
+  activity bucket is empty (a key may start or stop an activity; one that did takes a token), and the first answer
+  that isn't a device command ends the call (`_key_did` says what the hub did; `_settle_key` waits for an activity
+  change and records it through `_set_activity`; `_key_in_flight` makes a change pushed before the answer ours).
+  `Outcome.note` carries that sentence to the tool's detail
 - `src/harmony_mcp/hubs.py`: `HubRegistry`, all the hubs, the rule for which one a call means,
   hub-qualified refs (`Den/Watch TV`), the first-call startup grace, bounded shutdown,
-  `healthy_count`/`status_summary` (from `available`; they send nothing); `activity_buttons` is the one refusal of
-  "through the running activity" on Harmony-NG (`server.harmony_fix_device` refuses there too, before anything else)
+  `healthy_count`/`status_summary` (from `available`; they send nothing); `buttons` is what "through an activity"
+  can press: the routed buttons on stock, the hub's activity keys for the running activity on a Harmony-NG hub with
+  the capability (`HubClient.activity_keys`: Commands with device `catalog.HUB_RESOLVED`, `PowerOffActivity` left
+  out), else `activity_buttons`' refusal (`server.harmony_fix_device` refuses on Harmony-NG before anything else)
 - `src/harmony_mcp/server.py`: MCP tools, resources and prompts (`MCPServer` from `mcp` 2.x). No tool returns
   the raw config on purpose (tens of KB the model can't use); `harmony_describe_activity` is the useful part
 - `src/harmony_mcp/export.py`: `describe_activity` (one activity's devices with expected power/input from its
@@ -113,7 +124,8 @@ explain the reasoning behind non-obvious changes instead of only making them.
   aioharmony talks to; used by tests *and* `simulate`. `sim/fake_ng_hub.py` + `fixtures/office_ng.json`: the 8089 API
   and WebSocket `NgApi` uses, with auth (`token=None` is auth off); helpers play the remote (`remote_start`), a blip
   (`drop`), a revoked token (`revoke`), a web UI edit (`push_config_changed`), a slow device (`gate`) (`simulate --ng`,
-  Office on 127.0.0.3)
+  Office on 127.0.0.3). Activity keys from slot 1's map in the fixture (`remote_maps`), written from the docs, not
+  from `ng_client.py`: `capabilities` (drop `activity_keys` to play older firmware), `rf_running`, `list_extra`
 - `deploy/alpine/`: OpenRC service, install script and the container smoke test CI runs; same
   layout as mcp-server-webos's, so both can share an LXC
 - `deploy/app.toml`, `deploy/release/`: continuous deployment through ha-deploy's release mode (its
@@ -207,7 +219,7 @@ explain the reasoning behind non-obvious changes instead of only making them.
   calls `refresh_info_from_hub()` itself (`_resync`).
 - At DEBUG it logs every payload sent and received (`call -v` / `doctor -v` show the frames).
 
-## Harmony-NG facts the code depends on (docs/API.md at v4.0.0; all `H-NG-*`, simulator-only)
+## Harmony-NG facts the code depends on (docs/API.md at v4.0.0, activity keys at v4.0.1; all `H-NG-*`, simulator-only)
 
 - Everything but `/health` wants the token; `user` role suffices for what we do. A 401/403 on the WebSocket upgrade
   is a refused upgrade, not a socket. After v4.0.0 the hub also closes a socket (1008) whose token is revoked.
@@ -216,7 +228,10 @@ explain the reasoning behind non-obvious changes instead of only making them.
 - A start or power off while a transition runs is *queued* by the hub, not refused (our busy guard refuses first);
   `force` power off therefore waits behind a running start on Harmony-NG.
 - `send_command` acks when the job is taken, not when it is done; one device per frame.
-- Activities route no buttons and have no fixit; key maps live per remote and are admin-only, so we never read them.
+- Activities route no buttons and have no fixit. The per-remote maps stay unread (`/api/rf-mapping`,
+  `/api/remote-mapping`), and the activity keys routes (4.12, 10.7f at v4.0.1, `user` role) are what we use: the hub
+  looks a key up in a remote slot's map for the running activity and answers what it ran (`kind`), which may be an activity start or stop,
+  Help, the hub's own sleep timer or a layer, not only a device command. `PowerOffActivity` is never pressed there.
 
 ## Status
 
