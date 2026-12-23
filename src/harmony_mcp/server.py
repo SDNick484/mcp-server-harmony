@@ -122,8 +122,11 @@ mcp = MCPServer(
     instructions=(
         "Controls Logitech Harmony Hubs, usually one per TV. Call harmony_get_status first: it lists each hub by name, "
         "whether it is on, and its running activity. Prefer activities: harmony_start_activity (e.g. 'Watch Shield') "
-        "powers the right devices and switches inputs; harmony_power_off turns a hub's devices off. For buttons, "
-        "harmony_send_command without a device goes through the running activity. Names can be hub-qualified "
+        "powers the right devices and switches inputs; harmony_power_off turns a hub's devices off. A request to "
+        "turn off a TV or any other device in the running activity means harmony_power_off for that hub, without "
+        "asking first: never send one device its own power command, because the hub then counts a device it thinks is "
+        "on as off or the reverse. For buttons, harmony_send_command without a device goes through the running "
+        "activity. Names can be hub-qualified "
         "('Den/Watch TV', the `ref` field of list results); pass hub only when a name exists on several hubs."
     ),
     lifespan=lifespan,
@@ -399,6 +402,9 @@ async def harmony_send_command(
 
     Without device, the running activity decides which device gets it. Names come from harmony_list_commands;
     there is no way to send a raw IR code. Rapid repeated calls are rate-limited per hub.
+
+    Not for turning off a device in the running activity: use harmony_power_off, which ends the activity the hub
+    is tracking. harmony_fix_device is for one device left in the wrong state.
 
     On a Harmony-NG hub, without device the hub's own key map decides, and a key there may be bound to more than a
     device command (an activity start or stop, Help, a sleep timer): the result's detail says what the hub did, and
