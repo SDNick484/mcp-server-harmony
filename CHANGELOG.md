@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
 ### Hardware
 
 - Steps 5 to 8 and 11 of `HARDWARE_VALIDATION.md` re-run on the Bedroom Hub (2026-11-24) after it moved to the Melodious 2.1.0 firmware beside stock 4.15.600: everything this server uses still works. `H-TIMING` is `hardware-verified`. `H-START-SEQUENCE`, `H-PRESS-SILENT` and `H-HOLD` stay `simulator-only` with what was seen in their notes: a held press was sustained on the Shield (Bluetooth) and not on the LG TV (IR).
