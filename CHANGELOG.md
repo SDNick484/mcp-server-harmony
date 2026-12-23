@@ -10,6 +10,7 @@
 
 ### Changed
 
+- The server instructions and `harmony_send_command`'s description now say that turning off a TV or another device in the running activity means `harmony_power_off` for its hub, not that device's own power command and not a question first. In mcp-server-shared's routing eval, a model sent the TV its own `PowerOff` or stopped to ask in about two trials of five.
 - CI's `wheel-smoke` job no longer runs on macOS: its hosted runners are so often unavailable that the job sits queued and holds up the PR. It now runs on Linux and Windows only.
 - The Alpine service starts the server with `python -m harmony_mcp` from the venv beside `run.sh`, and its init script uses `/opt/mcp-server-harmony/current` when it exists (release mode). A plain `install.sh` install behaves as before.
 - Every tool now has an authorization tier (`read`, `power-off`, `everyday` or `costly`; synced `remote.py`, shared `@tier`). None is costly, so no tool asks for confirmation. `harmony_power_off` is `power-off`, and so is `harmony_set_sleep_timer` when it sets a timer (cancelling is `everyday`); `harmony_send_command` is `everyday` because it can press any button, power-on included. The volume-up cap is separate from tiers.
