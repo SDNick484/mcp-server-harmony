@@ -90,12 +90,12 @@ async def test_files_are_readable_by_the_owner_only(fake_hub, tmp_path):
 
 async def test_addresses_stay_unless_redact(fake_hub, tmp_path, monkeypatch):
     # The fake hub is on loopback, which redaction leaves alone, so give it a LAN-looking address in a device.
-    fake_hub.config["device"][0]["ipAddress"] = "192.168.1.77"
+    fake_hub.config["device"][0]["ipAddress"] = "192.0.2.77"
     assert await cli._cmd_export(export_args("--dir", str(tmp_path / "a"))) == 0
-    assert "192.168.1.77" in (tmp_path / "a" / "living-room.json").read_text()
+    assert "192.0.2.77" in (tmp_path / "a" / "living-room.json").read_text()
     assert await cli._cmd_export(export_args("--dir", str(tmp_path / "b"), "--redact")) == 0
     shared = (tmp_path / "b" / "living-room.json").read_text()
-    assert "192.168.1.77" not in shared and "x.x.x.77" in shared
+    assert "192.0.2.77" not in shared and "x.x.x.77" in shared
 
 
 async def test_export_of_an_unreachable_hub_fails_cleanly(config_dir, tmp_path, capsys):

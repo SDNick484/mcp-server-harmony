@@ -28,7 +28,7 @@ pytestmark = pytest.mark.anyio
 @pytest.mark.parametrize(
     "raw,expected",
     [
-        ("192.168.1.60: Connecting to hub", "x.x.x.60: Connecting to hub"),
+        ("192.0.2.60: Connecting to hub", "x.x.x.60: Connecting to hub"),
         ("ws://10.0.0.7:8088/?hubId=1234", "ws://x.x.x.7:8088/?hubId=1234"),
         ("bound 127.0.0.2 and 0.0.0.0", "bound 127.0.0.2 and 0.0.0.0"),  # loopback says nothing about you
         ("mac AA:BB:CC:DD:EE:FF here", "mac xx:xx:xx:xx:EE:FF here"),
@@ -42,9 +42,9 @@ def test_redact(raw, expected):
 
 def test_tracebacks_are_redacted_too():
     try:
-        raise OSError("Connect call failed ('192.168.1.61', 8088)")
+        raise OSError("Connect call failed ('192.0.2.61', 8088)")
     except OSError:
-        record = logging.LogRecord("x", logging.ERROR, __file__, 1, "failed for %s", ("192.168.1.61",), True)
+        record = logging.LogRecord("x", logging.ERROR, __file__, 1, "failed for %s", ("192.0.2.61",), True)
         import sys
 
         record.exc_info = sys.exc_info()

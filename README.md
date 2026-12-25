@@ -207,7 +207,7 @@ There's no pairing: a hub's local API answers anything on the LAN at **TCP 8088*
 ```sh
 mcp-server-harmony discover                       # SSDP: lists hubs that answer
 mcp-server-harmony check --discover               # ...and adds them all
-mcp-server-harmony check --host 192.168.1.60      # or one at a time, by IP
+mcp-server-harmony check --host 192.0.2.60      # or one at a time, by IP
 mcp-server-harmony doctor                         # each hub, layer by layer, with hints
 mcp-server-harmony call start_activity activity="Den/Watch TV"     # one tool, as the model calls it
 ```
@@ -234,7 +234,7 @@ goes) lives only on the hub and in that cloud. `export` writes it down:
 
 ```sh
 mcp-server-harmony export                       # every configured hub, into export/ in the config folder
-mcp-server-harmony export --dir ~/harmony --host 192.168.1.60 --redact
+mcp-server-harmony export --dir ~/harmony --host 192.0.2.60 --redact
 ```
 
 For each hub it writes two files, readable by you only:
@@ -269,7 +269,7 @@ venv to manage. In Claude Desktop's `claude_desktop_config.json`:
 Or point `command` at the venv you installed into (`~/.venvs/harmony/bin/mcp-server-harmony`; on
 Windows, `...\Scripts\mcp-server-harmony.exe`). Run `check` first (`uvx mcp-server-harmony check --host <ip>`):
 the server reads the hubs from its `config.json`, so the client config needs no settings. Alternatively,
-pass the hub addresses directly in the client config with `"env": {"HARMONY_HOSTS": "192.168.1.60,192.168.1.61"}`.
+pass the hub addresses directly in the client config with `"env": {"HARMONY_HOSTS": "192.0.2.60,192.0.2.61"}`.
 Claude Desktop doesn't see your shell's `PATH`, so if it can't start `uvx`, give its full path (`which uvx`, or
 `where uvx` on Windows).
 
@@ -389,8 +389,8 @@ the image and checks that it runs as non-root and that `serve --http` answers `/
 ```json
 {
   "hubs": [
-    { "host": "192.168.1.60", "name": "Living Room" },
-    { "host": "192.168.1.61", "name": "Den" }
+    { "host": "192.0.2.60", "name": "Living Room" },
+    { "host": "192.0.2.61", "name": "Den" }
   ]
 }
 ```
@@ -423,7 +423,7 @@ startup and by `doctor`. `"history": false` turns off the activity history (or `
 `harmony_tune_channel` can press (lineups differ per TV provider, so they belong to a hub):
 
 ```json
-{ "host": "192.168.1.60", "name": "Living Room", "channels": { "ESPN": "702", "KQED": "9.1" } }
+{ "host": "192.0.2.60", "name": "Living Room", "channels": { "ESPN": "702", "KQED": "9.1" } }
 ```
 
 Numbers are strings of up to 6 digits with at most one `-` or `.`; a bad entry is skipped and reported
