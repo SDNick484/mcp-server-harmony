@@ -11,14 +11,14 @@ One server can drive several hubs (say, one per TV). ``config.json``::
 
     {
       "hubs": [
-        {"host": "192.168.1.60", "name": "Living Room"},
-        {"host": "192.168.1.61"}
+        {"host": "192.0.2.60", "name": "Living Room"},
+        {"host": "192.0.2.61"}
       ]
     }
 
 A hub may also list channel favorites, a name for each number harmony_tune_channel can press::
 
-    {"host": "192.168.1.60", "name": "Living Room", "channels": {"ESPN": "702", "KQED": "9.1"}}
+    {"host": "192.0.2.60", "name": "Living Room", "channels": {"ESPN": "702", "KQED": "9.1"}}
 
 A hub may say which firmware it runs, ``"backend"``: ``"auto"`` (the default: ask the hub, see
 firmware.py), ``"stock"`` (Logitech's protocol on 8088, whatever the hub runs; on a Harmony-NG hub
