@@ -434,7 +434,7 @@ like any other config problem. `check` keeps the map when it rewrites the file, 
 
 | Tool                      | What it does                                                                                     |
 | ------------------------- | ------------------------------------------------------------------------------------------------ |
-| `harmony_get_status`      | Start here: every hub's name, reachable, backend (`stock` or `harmony-ng`), any `problem`, firmware, on/off, running activity, and any `transition` |
+| `harmony_get_status`      | Start here: every hub's name, reachable, backend (`stock` or `harmony-ng`), any `problem`, firmware, on/off, running activity, and any `transition`; also `server_version` and, when the installer recorded it, `commit` |
 | `harmony_list_activities` | Activities on each hub, with `ref`, marking the running ones                                    |
 | `harmony_list_devices`    | Devices on each hub, with `ref`, manufacturer, model and command count                          |
 | `harmony_list_commands`   | Commands for an activity or device (default: the running activity), and which device gets each  |
