@@ -142,7 +142,8 @@ async def test_initialize_reports_the_package_version(mcp_client):
     assert mcp_client.server_info.version == __version__
 
 
-async def test_get_status(mcp_client):
+async def test_get_status(mcp_client, monkeypatch, tmp_path):
+    monkeypatch.setenv("MCP_COMMIT_FILE", str(tmp_path / "none"))  # an installed copy has a real COMMIT file
     result = await mcp_client.call_tool("harmony_get_status", {})
     assert result.structured_content == {
         "dry_run": False,
