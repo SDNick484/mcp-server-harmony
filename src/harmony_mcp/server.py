@@ -70,7 +70,7 @@ from .limits import (
 from .logsafe import redact
 from .lookup import unknown_with_suggestions
 from .ng_client import POWER_OFF_KEY
-from .remote import request_state_security, tier
+from .remote import request_state_security, running_commit, tier
 from .tools import ACT, ACT_IDEMPOTENT, READ_ONLY, trim_tools
 
 log = logging.getLogger(__name__)
@@ -150,6 +150,8 @@ Hub = Annotated[
 # --- result shapes (each becomes an outputSchema) ---------------------------------------
 class HubsStatus(TypedDict):
     dry_run: bool  # true: writes are reported, not sent
+    server_version: str  # this server's release, to tell a stale client tool list from an old server
+    commit: NotRequired[str]  # the installed commit, when the installer recorded one (the COMMIT file)
     hubs: list[Status]
     hint: NotRequired[str]  # only with no hub configured: how to add one
 
@@ -257,7 +259,8 @@ async def harmony_get_status() -> HubsStatus:
     """Start here. Lists every hub (one per TV) with whether it's reachable, on or off, and its running activity.
 
     transition is non-null while an activity is starting or powering off; that hub's commands wait until it
-    clears. dry_run true means this server reports writes instead of sending them.
+    clears. dry_run true means this server reports writes instead of sending them. server_version (and commit,
+    when known) say which build answered: if a tool it should have is missing, the client's tool list is stale.
 
     sleep_timer is a pending harmony_set_sleep_timer (when it fires, minutes left) or null. last_sleep_timer says how
     the previous one ended (fired, cancelled or failed, and why): nothing else tells you when a timer fires, so
@@ -269,7 +272,13 @@ async def harmony_get_status() -> HubsStatus:
     the user can do (a missing or refused token): pass it on rather than retrying.
     """
     r = await ready_hubs()
-    status: HubsStatus = {"dry_run": r.settings.dry_run, "hubs": [h.snapshot() for h in r.hubs]}
+    status: HubsStatus = {
+        "dry_run": r.settings.dry_run,
+        "server_version": __version__,
+        "hubs": [h.snapshot() for h in r.hubs],
+    }
+    if commit := running_commit().get("commit"):
+        status["commit"] = commit
     if not r.hubs:
         # A first run: an empty list alone reads as "you have no hubs", so say how to add one.
         status["hint"] = NO_HUBS

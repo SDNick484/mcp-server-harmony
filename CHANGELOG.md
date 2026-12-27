@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `harmony_get_status` reports `server_version` and, when the installer wrote a COMMIT file, `commit`, so a model can tell a stale client tool list from an old server (#45).
+
 ## [0.5.0] - 2026-12-22
 
 ### Hardware

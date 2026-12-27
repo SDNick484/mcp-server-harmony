@@ -142,10 +142,12 @@ async def test_initialize_reports_the_package_version(mcp_client):
     assert mcp_client.server_info.version == __version__
 
 
-async def test_get_status(mcp_client):
+async def test_get_status(mcp_client, monkeypatch, tmp_path):
+    monkeypatch.setenv("MCP_COMMIT_FILE", str(tmp_path / "none"))  # an installed copy has a real COMMIT file
     result = await mcp_client.call_tool("harmony_get_status", {})
     assert result.structured_content == {
         "dry_run": False,
+        "server_version": server.__version__,
         "hubs": [
             {
                 "hub": "Living Room",
@@ -381,3 +383,13 @@ async def test_with_feedback_on_every_tool_still_has_a_title_annotations_and_a_t
         await assert_every_tool_has_a_tier(server.mcp)
     finally:
         await c.__aexit__(None, None, None)
+
+
+async def test_status_says_which_build_answered(mcp_client, monkeypatch, tmp_path):
+    commit = tmp_path / "COMMIT"
+    monkeypatch.setenv("MCP_COMMIT_FILE", str(commit))
+    status = (await mcp_client.call_tool("harmony_get_status", {})).structured_content
+    assert status["server_version"] == server.__version__ and "commit" not in status
+    commit.write_text("0123abc\nexample/repo\n")
+    status = (await mcp_client.call_tool("harmony_get_status", {})).structured_content
+    assert status["commit"] == "0123abc"
