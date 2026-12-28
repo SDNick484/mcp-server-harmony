@@ -6,6 +6,10 @@
 
 - `harmony_get_status` reports `server_version` and, when the installer wrote a COMMIT file, `commit`, so a model can tell a stale client tool list from an old server (#45).
 
+### Changed
+
+- The minimum `mcp` is now 2.4 (was 2.3), the release the tests run on, so an upgrade of an existing install moves to it.
+
 ## [0.5.0] - 2026-12-22
 
 ### Hardware
