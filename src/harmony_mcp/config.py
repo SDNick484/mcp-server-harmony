@@ -140,6 +140,23 @@ def _flag(value: str | None) -> bool:
     return (value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _shown(value: Any) -> str:
+    """A config.json value for a problem line: a plain value as written, a list or an object only by its kind.
+
+    A problem is printed and logged, and a mistyped config.json can hold a token anywhere: a whole entry is
+    never echoed (and neither is a long string), only what kind of thing stood where something else belongs.
+    """
+    if isinstance(value, dict):
+        return "an object"
+    if isinstance(value, list):
+        return "a list"
+    if isinstance(value, str) and len(value) > _SHOWN_MAX:
+        return f"a string of {len(value)} characters"
+    return repr(value)
+
+
+_SHOWN_MAX = 40  # longer than any value these settings take
+
 _OFF = ("0", "false", "no", "off")
 _ON = ("1", "true", "yes", "on")
 
@@ -156,7 +173,7 @@ def _history_enabled(env: str | None, data: dict[str, Any], problems: list[str])
     value = data.get("history")
     if value is None or isinstance(value, bool):
         return value is not False
-    problems.append(f"ignoring history {value!r} in config.json: expected true or false")
+    problems.append(f"ignoring history {_shown(value)} in config.json: expected true or false")
     return True
 
 
@@ -172,7 +189,7 @@ def _feedback_enabled(env: str | None, data: dict[str, Any], problems: list[str]
     value = data.get("feedback")
     if value is None or isinstance(value, bool):
         return value is True
-    problems.append(f"ignoring feedback {value!r} in config.json: expected true or false")
+    problems.append(f"ignoring feedback {_shown(value)} in config.json: expected true or false")
     return False
 
 
@@ -245,7 +262,7 @@ def _backend(raw: Any, hub: str, problems: list[str]) -> BackendSetting:
         return "auto"
     if raw in BACKENDS:
         return raw  # type: ignore[no-any-return]
-    problems.append(f"ignoring backend {raw!r} for hub {hub} in config.json: expected auto, stock or harmony-ng")
+    problems.append(f"ignoring backend {_shown(raw)} for hub {hub} in config.json: expected auto, stock or harmony-ng")
     return "auto"
 
 
@@ -273,18 +290,35 @@ def _remote_slot(raw: Any, hub: str, problems: list[str]) -> int:
         return 1
     if isinstance(raw, int) and not isinstance(raw, bool) and raw in REMOTE_SLOTS:
         return raw
-    problems.append(f"ignoring remote_slot {raw!r} for hub {hub} in config.json: expected a whole number from 1 to 6")
+    problems.append(
+        f"ignoring remote_slot {_shown(raw)} for hub {hub} in config.json: expected a whole number from 1 to 6"
+    )
     return 1
+
+
+def _entry_problem(e: Any) -> str:
+    """What is wrong with a hub entry, by its shape alone. Never its values or its keys: an entry with a typo in
+    it can still hold a token, and this text is printed by the CLI and written to the log."""
+    if isinstance(e, str):
+        return "an empty string"
+    if isinstance(e, dict):
+        return 'an object without "host"' if "host" not in e else 'its "host" is not a non-empty string'
+    if isinstance(e, list):
+        return "a list"
+    if e is None:
+        return "null"
+    return "true or false" if isinstance(e, bool) else "a number"
 
 
 def _file_hubs(data: dict[str, Any], problems: list[str] | None = None) -> list[HubSettings]:
     """The hubs in config.json, in order, without duplicates."""
     problems = [] if problems is None else problems
-    entries: list[Any] = list(data.get("hubs") or [])
+    # Each entry with what a problem calls it: its place in "hubs" (1 is the first), never what it holds.
+    entries: list[tuple[str, Any]] = [(f"hub entry {i}", e) for i, e in enumerate(data.get("hubs") or [], 1)]
     if isinstance(data.get("host"), str):  # the single-hub form
-        entries.insert(0, data["host"])
+        entries.insert(0, ('the top-level "host"', data["host"]))
     hubs: list[HubSettings] = []
-    for e in entries:
+    for where, e in entries:
         if isinstance(e, str) and e.strip():
             hub = HubSettings(e.strip())
         elif isinstance(e, dict) and isinstance(e.get("host"), str) and e["host"].strip():
@@ -299,7 +333,7 @@ def _file_hubs(data: dict[str, Any], problems: list[str] | None = None) -> list[
                 remote_slot=_remote_slot(e.get("remote_slot"), host, problems),
             )
         else:
-            problems.append(f"ignoring hub entry {e!r} in config.json: expected a host or {{host, name}}")
+            problems.append(f"ignoring {where} in config.json ({_entry_problem(e)}): expected a host or {{host, name}}")
             continue
         if (why := _host_problem(hub.host)) is not None:
             problems.append(f"ignoring a hub: {why}")
@@ -339,7 +373,7 @@ def load_settings() -> Settings:
             seen[key] = h.host
     protocol = data.get("protocol")
     if protocol not in (None, "WEBSOCKETS", "XMPP"):
-        problems.append(f"ignoring protocol {protocol!r} in config.json: expected WEBSOCKETS or XMPP")
+        problems.append(f"ignoring protocol {_shown(protocol)} in config.json: expected WEBSOCKETS or XMPP")
         protocol = None
     port = _port(data, "port", problems)
     ng_port = _port(data, "ng_port", problems)
@@ -361,7 +395,7 @@ def load_settings() -> Settings:
 def _port(data: dict[str, Any], key: str, problems: list[str]) -> int | None:
     port = data.get(key)
     if port is not None and not (isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536):
-        problems.append(f"ignoring {key} {port!r} in config.json: expected a number from 1 to 65535")
+        problems.append(f"ignoring {key} {_shown(port)} in config.json: expected a number from 1 to 65535")
         return None
     return port
 
@@ -390,7 +424,7 @@ def _volume_up_limit(env: str | None, data: dict[str, Any], problems: list[str])
         return VOLUME_UP_LIMIT
     if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= VOLUME_UP_LIMIT:
         return value
-    problems.append(f"ignoring volume_up_limit {value!r} in config.json: {expected}")
+    problems.append(f"ignoring volume_up_limit {_shown(value)} in config.json: {expected}")
     return VOLUME_UP_LIMIT
 
 

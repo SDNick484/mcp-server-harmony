@@ -10,6 +10,11 @@
 
 - The minimum `mcp` is now 2.4 (was 2.3), the release the tests run on, so an upgrade of an existing install moves to it.
 
+### Security
+
+- A hub entry in `config.json` that can't be used (no `host`, or not an entry at all) is now reported by its place in `hubs` and the shape of what is wrong ("ignoring hub entry 2 in config.json (an object without "host")"), never by its contents: the old line printed the whole entry, and with it the entry's `token`. The other config problems no longer echo a list or an object, or a string of more than 40 characters, where a plain value belongs; a short plain value is still shown as written.
+- Text a hub supplies is cleaned the same way wherever a tool result or a log line carries it (printable characters only, one line, at most 160 characters). On a Harmony-NG hub that now covers the hub's name and version, every device's name, manufacturer and model, every activity's name, a command's label, and the hub's sentence and code when it refuses a start or a press; on a stock hub, the sentence and code of a refused start or press. Ids and a command's `name` are left as the hub gave them, because they are sent back to it.
+
 ## [0.5.0] - 2026-12-22
 
 ### Hardware
