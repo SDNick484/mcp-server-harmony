@@ -139,16 +139,20 @@ class KeyAnswer:
     layer_on: bool | None = None
 
 
-def _hub_text(raw: Any) -> str:
-    """Hub-supplied text, made safe to show: printable, one line, cut short."""
+def hub_text(raw: Any, empty: str = "no reason given") -> str:
+    """Hub-supplied text, made safe to show: printable, one line, cut short. ``empty`` stands in for nothing.
+
+    For what is shown or logged only (a name, a label, a refusal's sentence). Never for what goes back to the hub
+    as it came: an id (``_ng_id``), or a command's ``name``, which is the key a press is sent with.
+    """
     text = "".join(ch if ch.isprintable() else " " for ch in str(raw or "")).strip()
-    return text[:MAX_HUB_TEXT] or "no reason given"
+    return text[:MAX_HUB_TEXT] or empty
 
 
 def _key_refusal(status: int, doc: Any) -> NgKeyRefused:
     reason = doc.get("reason") if isinstance(doc, dict) else None
     error = doc.get("error") if isinstance(doc, dict) else None
-    return NgKeyRefused(status, reason if reason in KEY_REASONS else "unknown", _hub_text(error))
+    return NgKeyRefused(status, reason if reason in KEY_REASONS else "unknown", hub_text(error))
 
 
 def _key_answer(button: str, doc: dict[str, Any]) -> KeyAnswer:
@@ -161,12 +165,12 @@ def _key_answer(button: str, doc: dict[str, Any]) -> KeyAnswer:
         button=button,
         kind=kind if kind in KEY_KINDS else "unknown",
         device_id=_ng_id(doc.get("deviceId")),
-        command=_hub_text(command) if isinstance(command, str) and command else None,
+        command=hub_text(command) if isinstance(command, str) and command else None,
         activity=_ng_id(doc.get("activity")),
         state=state if state in ("starting", "stopping", "queued") else None,
         minutes=minutes if isinstance(minutes, int) and not isinstance(minutes, bool) else None,
         devices=tuple(
-            _hub_text(t["name"])
+            hub_text(t["name"])
             for t in (toggles if isinstance(toggles, list) else [])
             if isinstance(t, dict) and t.get("name")
         ),
@@ -220,13 +224,15 @@ def catalog_from_ng(inventory: Any, activities: Any) -> Catalog:
             log.debug("Skipping a Harmony-NG device without a usable id")
             continue
         names = [c["name"] for c in _items(d, "commands") if isinstance(c.get("name"), str) and c["name"]]
-        commands = tuple(Command(name=n, label=n, device_id=did, group="") for n in dict.fromkeys(names))
+        # A command's name is sent back to the hub as it came, so it is never cleaned; its label is only shown
+        # (and accepted as input, then resolved to the name), so it is.
+        commands = tuple(Command(name=n, label=hub_text(n, ""), device_id=did, group="") for n in dict.fromkeys(names))
         devices.append(
             Device(
                 did,
-                str(d.get("name") or did),
-                str(d.get("manufacturer") or ""),
-                str(d.get("model") or ""),
+                hub_text(d.get("name"), str(did)),
+                hub_text(d.get("manufacturer"), ""),
+                hub_text(d.get("model"), ""),
                 commands,
             )
         )
@@ -237,7 +243,7 @@ def catalog_from_ng(inventory: Any, activities: Any) -> Catalog:
             continue
         raw_ids = a.get("deviceIds")
         ids = tuple(i for r in (raw_ids if isinstance(raw_ids, list) else []) if (i := _ng_id(r)) is not None)
-        acts.append(Activity(aid, str(a.get("name") or aid), device_ids=tuple(dict.fromkeys(ids))))
+        acts.append(Activity(aid, hub_text(a.get("name"), str(aid)), device_ids=tuple(dict.fromkeys(ids))))
     return Catalog(tuple(acts), tuple(devices), origin="harmony-ng")
 
 
@@ -406,8 +412,9 @@ class NgApi:
         state = await self._get("/api/activity")
         if isinstance(status, dict):
             name, version = status.get("hub_name"), status.get("version")
-            self.name = name if isinstance(name, str) and name else self.name
-            self.fw_version = version if isinstance(version, str) and version else self.fw_version
+            # Both are shown (get_status, doctor, every message that names the hub) and logged: hub data, cleaned.
+            self.name = (hub_text(name, "") if isinstance(name, str) else "") or self.name
+            self.fw_version = (hub_text(version, "") if isinstance(version, str) else "") or self.fw_version
             self._take_capabilities(status)
         self.catalog = catalog_from_ng(inventory, activities)
         if isinstance(state, dict):
@@ -529,8 +536,8 @@ class NgApi:
             self._apply_state(doc, notify=True)
         elif kind == "snapshot":
             hub = doc.get("hub")
-            if isinstance(hub, dict) and isinstance(hub.get("hub_name"), str) and hub["hub_name"]:
-                self.name = hub["hub_name"]
+            if isinstance(hub, dict) and isinstance(hub.get("hub_name"), str):
+                self.name = hub_text(hub["hub_name"], "") or self.name
             if isinstance(hub, dict) and "capabilities" in hub:
                 self._take_capabilities(hub)
             if isinstance(doc.get("activity_state"), dict):
@@ -679,7 +686,7 @@ class NgApi:
                 errors.append(NgSendError(first, "connection", str(exc)))
                 break
             if ack.get("ok") is not True:
-                errors.append(NgSendError(first, str(ack.get("code", "?")), str(ack.get("error") or "no reason given")))
+                errors.append(NgSendError(first, _ack_code(ack), hub_text(ack.get("error"))))
                 break
         return errors
 
@@ -771,8 +778,13 @@ class NgApi:
         await self._shut()
 
 
+def _ack_code(ack: dict[str, Any]) -> str:
+    """A refusal's code as text. A number as it is (0 too); anything else is hub text like its sentence."""
+    return hub_text(str(ack.get("code", "?")), "?")
+
+
 def _ack_error(ack: dict[str, Any]) -> str:
-    return f"{ack.get('error') or 'no reason given'} (code {ack.get('code', '?')})"
+    return f"{hub_text(ack.get('error'))} (code {_ack_code(ack)})"
 
 
 def _frames(commands: Sequence[Any]) -> list[tuple[float, dict[str, Any], SendCommandDevice]]:

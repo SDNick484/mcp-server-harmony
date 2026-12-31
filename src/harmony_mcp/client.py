@@ -70,7 +70,7 @@ from .limits import (
     VOLUME_UP_WINDOW,
 )
 from .logsafe import mask_ip
-from .ng_client import POWER_OFF_KEY, UNKNOWN_TARGET, KeyAnswer, NgApi, NgAuthError, NgError, NgKeyRefused
+from .ng_client import POWER_OFF_KEY, UNKNOWN_TARGET, KeyAnswer, NgApi, NgAuthError, NgError, NgKeyRefused, hub_text
 from .ratelimit import TokenBucket, WindowLimit, refusal
 from .tasks import spawn_task, stop_task
 
@@ -169,6 +169,12 @@ KEY_DRY_RUN_NOTE = (
     "The hub's key map picks the device when a key is pressed; a key bound to an activity start or stop, Help, or a "
     "sleep timer would do that instead."
 )
+
+
+def _refusal(e: Any) -> str:
+    """Why the hub refused a press (aioharmony's SendCommandResponse, or ng_client's NgSendError): its sentence
+    and its code are hub data, so both are cleaned before a tool result carries them."""
+    return f"{hub_text(e.msg)} (code {hub_text(str(e.code), '?')})"
 
 
 def _sent_before(done: list[str]) -> str:
@@ -840,7 +846,10 @@ class HubClient:
             # would put back an activity the hub has since turned off.
             raise HarmonyError(f"{self.name}: '{what}' was interrupted by a later power off; check get_status.")
         if not ok:
-            raise HarmonyError(f"{self.name} refused '{what}': {msg or 'no reason given'}")
+            # The hub's own sentence is hub data. ng_client cleaned its own (and may have added to it); aioharmony
+            # passes a stock hub's on as it came, so that one is cleaned here.
+            why = (msg or "no reason given") if isinstance(api, NgApi) else hub_text(msg)
+            raise HarmonyError(f"{self.name} refused '{what}': {why}")
         # The pushed "new activity" normally arrives before start_activity
         # returns, but don't depend on callback ordering for our own state.
         self._set_activity(activity_id, source="this_server")
@@ -901,7 +910,7 @@ class HubClient:
         errors = await api.send_commands(sequence)
         if errors:
             e = errors[0]
-            raise HarmonyError(f"{self.name} rejected {command.name} for {device}: {e.msg} (code {e.code})")
+            raise HarmonyError(f"{self.name} rejected {command.name} for {device}: {_refusal(e)}")
         return Outcome(changed=True, sent=sent)
 
     # --- sleep timer ---------------------------------------------------------
@@ -1045,7 +1054,7 @@ class HubClient:
             # Presses before the failed one did go out; say so, so nobody assumes nothing happened.
             raise HarmonyError(
                 f"{self.name} rejected {e.command.command} for {self.catalog.device_name(e.command.device)} while "
-                f"{what}: {e.msg} (code {e.code}). The presses before it were sent."
+                f"{what}: {_refusal(e)}. The presses before it were sent."
             )
         return Outcome(changed=True, sent=sent)
 

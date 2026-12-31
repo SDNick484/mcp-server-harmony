@@ -28,8 +28,8 @@ from harmony_mcp.ng_client import (
     NgError,
     NgKeyRefused,
     _frames,
-    _hub_text,
     catalog_from_ng,
+    hub_text,
 )
 from harmony_mcp.sim.fake_ng_hub import FakeHarmonyNg, load_ng_fixture
 
@@ -440,7 +440,7 @@ async def test_the_hubs_own_text_is_cut_and_made_printable(hub, api):
     with pytest.raises(NgKeyRefused) as exc:
         await api.press_activity_key(1, "VolumeUp")
     assert exc.value.error == "IR transmit failed"
-    assert _hub_text("a\nb" + "c" * 500) == "a b" + "c" * 157 and _hub_text(None) == "no reason given"
+    assert hub_text("a\nb" + "c" * 500) == "a b" + "c" * 157 and hub_text(None) == "no reason given"
 
 
 async def test_a_key_bound_to_an_activity_start_settles_like_a_start(hub, api, rec):

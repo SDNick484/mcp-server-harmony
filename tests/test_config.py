@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from harmony_mcp.config import HubSettings, load_settings, save_hub
+from harmony_mcp.limits import VOLUME_UP_LIMIT
 
 from .conftest import DEN, LIVING
 
@@ -33,6 +34,79 @@ def test_bad_entries_are_skipped(config_dir):
     )
     s = load_settings()
     assert (s.hubs, s.protocol) == ((HubSettings(LIVING), HubSettings(DEN)), None)
+
+
+def test_a_malformed_hub_entry_is_named_by_its_place_never_by_what_it_holds(config_dir):
+    """A typo in a hub's entry ("hots") leaves its token in an entry nobody can use. The problem, which the CLI
+    prints and the server logs, says which entry and what is wrong with its shape, and nothing the entry holds."""
+    token = "tok" + "-EXAMPLE-" + "x" * 8  # built here, shaped like nothing a scanner knows
+    entries = [
+        LIVING,
+        {"hots": DEN, "name": "Example Den", "token": token},  # entry 2: the typo
+        {"host": ["192.0.2.30", token]},  # 3: a host that isn't a string
+        {"host": "  ", "token": token},  # 4
+        [token],  # 5
+        "",  # 6
+        7,  # 7
+        None,  # 8
+        True,  # 9
+    ]
+    (config_dir / "config.json").write_text(json.dumps({"hubs": entries}))
+    s = load_settings()
+    assert s.hubs == (HubSettings(LIVING),)
+    assert list(s.problems) == [
+        f"ignoring hub entry {n} in config.json ({why}): expected a host or {{host, name}}"
+        for n, why in [
+            (2, 'an object without "host"'),
+            (3, 'its "host" is not a non-empty string'),
+            (4, 'its "host" is not a non-empty string'),
+            (5, "a list"),
+            (6, "an empty string"),
+            (7, "a number"),
+            (8, "null"),
+            (9, "true or false"),
+        ]
+    ]
+    said = "\n".join(s.problems)
+    assert token not in said and "Example Den" not in said and "hots" not in said and DEN not in said
+
+
+def test_the_single_hub_form_is_named_as_such(config_dir):
+    (config_dir / "config.json").write_text(json.dumps({"host": " ", "hubs": [{"name": "Example Den"}]}))
+    assert list(load_settings().problems) == [
+        'ignoring the top-level "host" in config.json (an empty string): expected a host or {host, name}',
+        'ignoring hub entry 1 in config.json (an object without "host"): expected a host or {host, name}',
+    ]
+
+
+def test_a_list_or_an_object_where_a_plain_value_belongs_is_never_echoed(config_dir):
+    token = "tok" + "-EXAMPLE-" + "x" * 40
+    wrong = {"token": token}
+    (config_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "hubs": [{"host": LIVING, "backend": wrong, "remote_slot": [token]}],
+                "protocol": token,  # a long string is only counted
+                "port": wrong,
+                "ng_port": "8089",  # a short plain value is still shown as written
+                "history": wrong,
+                "feedback": [token],
+                "volume_up_limit": wrong,
+            }
+        )
+    )
+    said = list(load_settings().problems)
+    assert said == [
+        f"ignoring backend an object for hub {LIVING} in config.json: expected auto, stock or harmony-ng",
+        f"ignoring remote_slot a list for hub {LIVING} in config.json: expected a whole number from 1 to 6",
+        f"ignoring protocol a string of {len(token)} characters in config.json: expected WEBSOCKETS or XMPP",
+        "ignoring port an object in config.json: expected a number from 1 to 65535",
+        "ignoring ng_port '8089' in config.json: expected a number from 1 to 65535",
+        "ignoring history an object in config.json: expected true or false",
+        "ignoring feedback a list in config.json: expected true or false",
+        f"ignoring volume_up_limit an object in config.json: expected a whole number from 1 to {VOLUME_UP_LIMIT}",
+    ]
+    assert token not in "\n".join(said)
 
 
 def test_save_hub_adds_and_fills_names_but_never_renames(config_dir):
